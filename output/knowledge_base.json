@@ -6,15 +6,15 @@
     "owner": "sample-platform",
     "description": "Synthetic multi-domain health-tech, life sciences, and cloud platform organization.",
     "is_offline_fixture": true,
-    "generated_at": "2026-11-17 16:48:46 UTC"
+    "generated_at": "2026-12-05 03:20:51 UTC"
   },
   "summary": {
     "total_repositories": 16,
     "total_clusters": 10,
     "total_graph_nodes": 16,
-    "total_graph_edges": 38,
-    "cross_cluster_edges": 33,
-    "intra_cluster_edges": 5,
+    "total_graph_edges": 44,
+    "cross_cluster_edges": 37,
+    "intra_cluster_edges": 7,
     "hub_repositories": [
       "sample-api-gateway",
       "sample-auth-service",
@@ -59,6 +59,14 @@
       "total_stars": 947,
       "top_languages": [
         "Go"
+      ],
+      "tech_stack": [
+        "Go",
+        "Docker",
+        "Grpc",
+        "gRPC",
+        "Redis",
+        "PostgreSQL"
       ]
     },
     {
@@ -77,6 +85,16 @@
         "Go",
         "TypeScript",
         "Python"
+      ],
+      "tech_stack": [
+        "PostgreSQL",
+        "Docker",
+        "FastAPI",
+        "FHIR",
+        "Go",
+        "Next.js",
+        "Python",
+        "React"
       ]
     },
     {
@@ -92,6 +110,14 @@
       "total_stars": 1264,
       "top_languages": [
         "Python"
+      ],
+      "tech_stack": [
+        "ClickHouse",
+        "Python",
+        "FastAPI",
+        "Flink",
+        "Kafka",
+        "PyTorch"
       ]
     },
     {
@@ -108,6 +134,14 @@
       "top_languages": [
         "Python",
         "TypeScript"
+      ],
+      "tech_stack": [
+        "Node.js",
+        "npm",
+        "Pydantic",
+        "PyPI",
+        "Python",
+        "TypeScript"
       ]
     },
     {
@@ -122,6 +156,12 @@
       "total_stars": 612,
       "top_languages": [
         "Go"
+      ],
+      "tech_stack": [
+        "Go",
+        "JWT",
+        "PostgreSQL",
+        "Redis"
       ]
     },
     {
@@ -135,6 +175,12 @@
       ],
       "total_stars": 510,
       "top_languages": [
+        "Python"
+      ],
+      "tech_stack": [
+        "C++",
+        "Flink",
+        "Nextflow",
         "Python"
       ]
     },
@@ -150,6 +196,12 @@
       "total_stars": 328,
       "top_languages": [
         "Python"
+      ],
+      "tech_stack": [
+        "FastAPI",
+        "PostgreSQL",
+        "Python",
+        "Webhooks"
       ]
     },
     {
@@ -164,6 +216,14 @@
       "total_stars": 560,
       "top_languages": [
         "HCL"
+      ],
+      "tech_stack": [
+        "Docker",
+        "GitHub Actions",
+        "HCL",
+        "Helm",
+        "Kubernetes",
+        "Terraform"
       ]
     },
     {
@@ -178,6 +238,12 @@
       "total_stars": 310,
       "top_languages": [
         "Go"
+      ],
+      "tech_stack": [
+        "Go",
+        "gRPC",
+        "Protocol Buffers",
+        "Python"
       ]
     },
     {
@@ -192,6 +258,11 @@
       "total_stars": 180,
       "top_languages": [
         "Markdown"
+      ],
+      "tech_stack": [
+        "Markdown",
+        "Mermaid",
+        "OpenAPI"
       ]
     }
   ],
@@ -848,10 +919,10 @@
         "cluster_id": "core-platform",
         "cluster_name": "Core Platform & Business Services",
         "cluster_color": "#3B82F6",
-        "in_degree": 3,
-        "out_degree": 5,
-        "total_degree": 8,
-        "centrality_score": 0.533,
+        "in_degree": 6,
+        "out_degree": 7,
+        "total_degree": 13,
+        "centrality_score": 0.867,
         "is_hub": true,
         "is_bridge": true
       },
@@ -1129,10 +1200,10 @@
         "cluster_id": "data-ai-analytics",
         "cluster_name": "Data Intelligence & AI/ML",
         "cluster_color": "#8B5CF6",
-        "in_degree": 3,
+        "in_degree": 4,
         "out_degree": 1,
-        "total_degree": 4,
-        "centrality_score": 0.267,
+        "total_degree": 5,
+        "centrality_score": 0.333,
         "is_hub": true,
         "is_bridge": true
       },
@@ -1163,10 +1234,10 @@
         "cluster_id": "core-platform",
         "cluster_name": "Core Platform & Business Services",
         "cluster_color": "#3B82F6",
-        "in_degree": 4,
+        "in_degree": 5,
         "out_degree": 2,
-        "total_degree": 6,
-        "centrality_score": 0.4,
+        "total_degree": 7,
+        "centrality_score": 0.467,
         "is_hub": true,
         "is_bridge": true
       },
@@ -1196,10 +1267,10 @@
         "cluster_id": "core-platform",
         "cluster_name": "Core Platform & Business Services",
         "cluster_color": "#3B82F6",
-        "in_degree": 2,
+        "in_degree": 3,
         "out_degree": 3,
-        "total_degree": 5,
-        "centrality_score": 0.333,
+        "total_degree": 6,
+        "centrality_score": 0.4,
         "is_hub": true,
         "is_bridge": true
       },
@@ -1229,9 +1300,9 @@
         "cluster_name": "Developer Tooling & SDKs",
         "cluster_color": "#F59E0B",
         "in_degree": 0,
-        "out_degree": 1,
-        "total_degree": 1,
-        "centrality_score": 0.067,
+        "out_degree": 2,
+        "total_degree": 2,
+        "centrality_score": 0.133,
         "is_hub": false,
         "is_bridge": false
       },
@@ -1261,9 +1332,9 @@
         "cluster_name": "Developer Tooling & SDKs",
         "cluster_color": "#F59E0B",
         "in_degree": 1,
-        "out_degree": 1,
-        "total_degree": 2,
-        "centrality_score": 0.133,
+        "out_degree": 2,
+        "total_degree": 3,
+        "centrality_score": 0.2,
         "is_hub": false,
         "is_bridge": true
       },
@@ -1299,9 +1370,9 @@
         "cluster_name": "Infrastructure & Cloud Operations",
         "cluster_color": "#EF4444",
         "in_degree": 2,
-        "out_degree": 2,
-        "total_degree": 4,
-        "centrality_score": 0.267,
+        "out_degree": 4,
+        "total_degree": 6,
+        "centrality_score": 0.4,
         "is_hub": true,
         "is_bridge": true
       },
@@ -1396,6 +1467,28 @@
         "is_cross_cluster": true,
         "source_cluster": "core-platform",
         "target_cluster": "security-identity"
+      },
+      {
+        "source": 101,
+        "target": 110,
+        "type": "routes_to",
+        "label": "Routes API to",
+        "description": "sample-api-gateway routes API requests to sample-user-service.",
+        "weight": 2.0,
+        "is_cross_cluster": false,
+        "source_cluster": "core-platform",
+        "target_cluster": "core-platform"
+      },
+      {
+        "source": 101,
+        "target": 111,
+        "type": "routes_to",
+        "label": "Routes API to",
+        "description": "sample-api-gateway routes API requests to sample-notification-service.",
+        "weight": 2.0,
+        "is_cross_cluster": false,
+        "source_cluster": "core-platform",
+        "target_cluster": "core-platform"
       },
       {
         "source": 102,
@@ -1607,12 +1700,34 @@
         "target_cluster": "core-platform"
       },
       {
+        "source": 112,
+        "target": 101,
+        "type": "interfaces_with",
+        "label": "Client SDK for",
+        "description": "sample-python-sdk provides client bindings for sample-api-gateway.",
+        "weight": 1.8,
+        "is_cross_cluster": true,
+        "source_cluster": "developer-tooling",
+        "target_cluster": "core-platform"
+      },
+      {
         "source": 113,
         "target": 101,
         "type": "depends_on",
         "label": "Depends on",
         "description": "sample-js-sdk imports and depends on sample-api-gateway.",
         "weight": 2.5,
+        "is_cross_cluster": true,
+        "source_cluster": "developer-tooling",
+        "target_cluster": "core-platform"
+      },
+      {
+        "source": 113,
+        "target": 101,
+        "type": "interfaces_with",
+        "label": "Client SDK for",
+        "description": "sample-js-sdk provides client bindings for sample-api-gateway.",
+        "weight": 1.8,
         "is_cross_cluster": true,
         "source_cluster": "developer-tooling",
         "target_cluster": "core-platform"
@@ -1635,6 +1750,28 @@
         "label": "Depends on",
         "description": "sample-infrastructure imports and depends on sample-data-pipeline.",
         "weight": 2.5,
+        "is_cross_cluster": true,
+        "source_cluster": "infrastructure-devops",
+        "target_cluster": "data-ai-analytics"
+      },
+      {
+        "source": 114,
+        "target": 101,
+        "type": "provisions",
+        "label": "Provisions & Deploys",
+        "description": "sample-infrastructure manages infrastructure and deployment for sample-api-gateway.",
+        "weight": 1.2,
+        "is_cross_cluster": true,
+        "source_cluster": "infrastructure-devops",
+        "target_cluster": "core-platform"
+      },
+      {
+        "source": 114,
+        "target": 109,
+        "type": "provisions",
+        "label": "Provisions & Deploys",
+        "description": "sample-infrastructure manages infrastructure and deployment for sample-data-pipeline.",
+        "weight": 1.2,
         "is_cross_cluster": true,
         "source_cluster": "infrastructure-devops",
         "target_cluster": "data-ai-analytics"
@@ -1796,7 +1933,7 @@
     ],
     "cluster_connectivity_matrix": {
       "core-platform": {
-        "core-platform": 2,
+        "core-platform": 4,
         "medical-healthcare": 1,
         "data-ai-analytics": 0,
         "developer-tooling": 0,
@@ -1832,7 +1969,7 @@
         "documentation-specs": 0
       },
       "developer-tooling": {
-        "core-platform": 2,
+        "core-platform": 4,
         "medical-healthcare": 0,
         "data-ai-analytics": 0,
         "developer-tooling": 0,
@@ -1880,9 +2017,9 @@
         "documentation-specs": 0
       },
       "infrastructure-devops": {
-        "core-platform": 1,
+        "core-platform": 2,
         "medical-healthcare": 0,
-        "data-ai-analytics": 1,
+        "data-ai-analytics": 2,
         "developer-tooling": 0,
         "security-identity": 0,
         "life-sciences-bio": 0,

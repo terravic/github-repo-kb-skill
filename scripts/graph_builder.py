@@ -127,7 +127,7 @@ class KnowledgeGraphBuilder:
                 for other in repositories:
                     if other["id"] == repo_id:
                         continue
-                    if other.get("cluster_id") == "core-services" and any(
+                    if other.get("cluster_id") == "core-platform" and any(
                         term in other["name"].lower() for term in ["api", "gateway"]
                     ):
                         add_edge(
@@ -143,7 +143,7 @@ class KnowledgeGraphBuilder:
                 for other in repositories:
                     if other["id"] == repo_id:
                         continue
-                    if other.get("cluster_id") == "core-services" and "gateway" not in other["name"].lower():
+                    if other.get("cluster_id") == "core-platform" and "gateway" not in other["name"].lower():
                         add_edge(
                             source_id=repo_id,
                             target_id=other["id"],
@@ -153,7 +153,7 @@ class KnowledgeGraphBuilder:
                             weight=2.0,
                         )
 
-            if repo.get("cluster_id") == "frontend-ui":
+            if repo.get("cluster_id") == "frontend-applications":
                 for other in repositories:
                     if other["id"] == repo_id:
                         continue
@@ -171,7 +171,7 @@ class KnowledgeGraphBuilder:
                 for other in repositories:
                     if other["id"] == repo_id:
                         continue
-                    if other.get("cluster_id") in ["core-services", "data-analytics"]:
+                    if other.get("cluster_id") in ("core-platform", "data-ai-analytics"):
                         if any(term in other["name"].lower() for term in ["gateway", "pipeline", "auth", "server", "app"]):
                             add_edge(
                                 source_id=repo_id,
@@ -182,11 +182,11 @@ class KnowledgeGraphBuilder:
                                 weight=1.2,
                             )
 
-            if repo.get("cluster_id") == "libraries-shared":
+            if repo.get("cluster_id") == "utilities-libraries":
                 for other in repositories:
                     if other["id"] == repo_id:
                         continue
-                    if other.get("cluster_id") in ["core-services"]:
+                    if other.get("cluster_id") == "core-platform":
                         add_edge(
                             source_id=other["id"],
                             target_id=repo_id,
@@ -220,21 +220,29 @@ class KnowledgeGraphBuilder:
                         )
 
         # 4. Fallback Shared Tech or Cluster Affinity for Small / Monolithic Orgs
+        edge_cap = len(repositories) * 2
         if len(edges) < len(repositories) and len(repositories) > 1:
             for i, repo_a in enumerate(repositories):
+                if len(edges) >= edge_cap:
+                    break
                 lang_a = (repo_a.get("primary_language") or "").lower()
                 cluster_a = repo_a.get("cluster_id")
                 for repo_b in repositories[i + 1:]:
+                    if len(edges) >= edge_cap:
+                        break
                     lang_b = (repo_b.get("primary_language") or "").lower()
                     cluster_b = repo_b.get("cluster_id")
 
                     # Connect if same cluster or same primary language (if not already connected)
-                    if (cluster_a == cluster_b and cluster_a != "general") or (lang_a and lang_a == lang_b and lang_a != "other"):
-                        if (repo_a["id"], repo_b["id"], "shares_tech") not in edge_keys_seen and (
-                            repo_b["id"], repo_a["id"], "shares_tech"
-                        ) not in edge_keys_seen and (
-                            repo_a["id"], repo_b["id"], "depends_on"
-                        ) not in edge_keys_seen:
+                    if (
+                        cluster_a == cluster_b and cluster_a not in ("general", "general-utilities")
+                    ) or (lang_a and lang_a == lang_b and lang_a != "other"):
+                        if (
+                            (repo_a["id"], repo_b["id"], "shares_tech") not in edge_keys_seen
+                            and (repo_b["id"], repo_a["id"], "shares_tech") not in edge_keys_seen
+                            and (repo_a["id"], repo_b["id"], "depends_on") not in edge_keys_seen
+                            and (repo_b["id"], repo_a["id"], "depends_on") not in edge_keys_seen
+                        ):
                             reason = f"Shared {repo_a.get('primary_language')} stack" if lang_a == lang_b else f"Shared domain ({repo_a.get('cluster_name')})"
                             add_edge(
                                 source_id=repo_a["id"],
@@ -244,8 +252,6 @@ class KnowledgeGraphBuilder:
                                 description=f"{repo_a['name']} and {repo_b['name']} share {reason.lower()}.",
                                 weight=0.8,
                             )
-                            if len(edges) >= len(repositories) * 2:
-                                break
 
         # Calculate Centrality and Hub Classification
         total_repos = len(repositories)

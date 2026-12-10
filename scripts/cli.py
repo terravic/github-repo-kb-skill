@@ -67,24 +67,36 @@ def load_config(config_path: str) -> Dict[str, Any]:
     """Load and validate scanner configuration JSON file against strict schema and size limits."""
     safe_path = validate_path_safe(config_path, for_write=False)
     if not os.path.isfile(safe_path):
-        return {}
+        raise FileNotFoundError(f"Configuration file not found: '{config_path}'")
     data = load_json_limited(safe_path, max_bytes=MAX_CONFIG_BYTES)
     return validate_config_schema(data)
 
 
-def query_knowledge_base(user_query: str, kb_path: str = "output/knowledge_base.json") -> Dict[str, Any]:
+def query_knowledge_base(user_query: str, kb_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Search a generated knowledge base for the best matching repository for a given query.
+    Fails closed when an explicit kb_path is provided and does not exist.
     """
-    safe_kb_path = validate_path_safe(kb_path, for_write=False)
-    if not os.path.isfile(safe_kb_path):
-        # Check sample output fallback
-        sample_path = os.path.join("examples", "sample_output", "knowledge_base.json")
-        if os.path.isfile(sample_path):
-            safe_kb_path = sample_path
-        else:
+    if not isinstance(user_query, str) or not user_query.strip():
+        raise ValueError("Query string must not be empty.")
+
+    if kb_path is not None:
+        safe_kb_path = validate_path_safe(kb_path, for_write=False)
+        if not os.path.isfile(safe_kb_path):
             raise FileNotFoundError(
                 f"Knowledge base file not found at '{kb_path}'. "
+                "Please run a repository scan first to generate the knowledge base."
+            )
+    else:
+        default_kb = validate_path_safe(os.path.join("output", "knowledge_base.json"), for_write=False)
+        sample_kb = os.path.join(REPO_ROOT, "examples", "sample_output", "knowledge_base.json")
+        if os.path.isfile(default_kb):
+            safe_kb_path = default_kb
+        elif os.path.isfile(sample_kb):
+            safe_kb_path = sample_kb
+        else:
+            raise FileNotFoundError(
+                "Knowledge base file not found at 'output/knowledge_base.json'. "
                 "Please run a repository scan first to generate the knowledge base."
             )
 
@@ -126,9 +138,9 @@ def run_pipeline(
     fixture_path: Optional[str] = None,
     output_dir: Optional[str] = None,
     token: Optional[str] = None,
-    max_repos: int = 100,
-    include_forks: bool = False,
-    include_archived: bool = True,
+    max_repos: Optional[int] = None,
+    include_forks: Optional[bool] = None,
+    include_archived: Optional[bool] = None,
     verbose: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -137,11 +149,12 @@ def run_pipeline(
     """
     config: Dict[str, Any] = {}
     config_base_dir = os.getcwd()
-    if config_path:
+    if config_path is not None:
         safe_cfg_path = validate_path_safe(config_path, for_write=False)
-        if os.path.isfile(safe_cfg_path):
-            config = load_config(safe_cfg_path)
-            config_base_dir = os.path.dirname(os.path.abspath(safe_cfg_path))
+        if not os.path.isfile(safe_cfg_path):
+            raise FileNotFoundError(f"Configuration file not found: '{config_path}'")
+        config = load_config(safe_cfg_path)
+        config_base_dir = os.path.dirname(os.path.abspath(safe_cfg_path))
 
     scan_opts = config.get("scan_options", {}) if isinstance(config.get("scan_options"), dict) else {}
 
@@ -166,18 +179,39 @@ def run_pipeline(
         )
 
     resolved_token = cli_token or cfg_token or env_token
-    active_secrets = [s for s in (cli_token, cfg_token, env_token, resolved_token) if s]
 
-    raw_max_repos = max_repos or scan_opts.get("max_repos", 100)
-    try:
-        resolved_max_repos = max(1, min(int(raw_max_repos), 1000))
-    except (TypeError, ValueError):
-        resolved_max_repos = 100
+    raw_max_repos = scan_opts.get("max_repos", 100) if max_repos is None else max_repos
+    if (
+        isinstance(raw_max_repos, bool)
+        or not isinstance(raw_max_repos, int)
+        or raw_max_repos <= 0
+        or raw_max_repos > 1000
+    ):
+        raise ValueError("max_repos must be an integer between 1 and 1000.")
+    resolved_max_repos = raw_max_repos
 
-    resolved_include_forks = bool(include_forks or scan_opts.get("include_forks", False))
-    resolved_include_archived = include_archived if include_archived is not None else bool(scan_opts.get("include_archived", True))
+    raw_include_forks = scan_opts.get("include_forks", False) if include_forks is None else include_forks
+    if not isinstance(raw_include_forks, bool):
+        raise ValueError("include_forks must be a boolean.")
+    resolved_include_forks = raw_include_forks
+
+    raw_include_archived = scan_opts.get("include_archived", True) if include_archived is None else include_archived
+    if not isinstance(raw_include_archived, bool):
+        raise ValueError("include_archived must be a boolean.")
+    resolved_include_archived = raw_include_archived
 
     out_cfg = config.get("output", {}) if isinstance(config.get("output"), dict) else {}
+    generate_json = out_cfg.get("generate_json", True)
+    generate_markdown = out_cfg.get("generate_markdown", True)
+    generate_dashboard = out_cfg.get("generate_dashboard", True)
+    for flag_name, flag_val in (
+        ("generate_json", generate_json),
+        ("generate_markdown", generate_markdown),
+        ("generate_dashboard", generate_dashboard),
+    ):
+        if not isinstance(flag_val, bool):
+            raise ValueError(f"'output.{flag_name}' must be a boolean.")
+
     if output_dir is not None:
         resolved_out_dir = validate_path_safe(output_dir, for_write=True)
     else:
@@ -194,29 +228,19 @@ def run_pipeline(
     print("[Step 1/5] Ingesting repository metadata...")
     scanner = GitHubScanner(token=resolved_token)
 
-    if fixture_path:
-        # User explicitly passed a fixture
+    if fixture_path is not None:
         safe_fixture = validate_path_safe(fixture_path, for_write=False)
         print(f"Loading offline synthetic dataset: {_display_path(safe_fixture)}")
         raw_result = scanner.load_fixture(safe_fixture)
-    elif target_url:
-        # User explicitly passed a GitHub URL
+    elif target_url is not None:
+        # Explicit GitHub URL: fail closed on invalid URL, SSRF, or API error
         print(f"Scanning public GitHub target: {strip_control_chars(target_url)}")
-        try:
-            raw_result = scanner.scan_online(
-                url=target_url,
-                include_forks=resolved_include_forks,
-                include_archived=resolved_include_archived,
-                max_repos=resolved_max_repos,
-            )
-        except Exception as e:
-            print(f"[Notice] Online scan encountered: {redact_secrets(e, active_secrets)}")
-            fallback_fixture = os.path.join("examples", "synthetic_sample_org.json")
-            if os.path.isfile(fallback_fixture):
-                print(f"[Fallback] Using synthetic dataset for demonstration: {_display_path(fallback_fixture)}")
-                raw_result = scanner.load_fixture(fallback_fixture)
-            else:
-                raise e
+        raw_result = scanner.scan_online(
+            url=target_url,
+            include_forks=resolved_include_forks,
+            include_archived=resolved_include_archived,
+            max_repos=resolved_max_repos,
+        )
     elif scan_opts.get("offline_fixture"):
         # Config specifies an offline fixture -- confine within config base directory
         safe_cfg_fixture = validate_path_safe(
@@ -228,27 +252,17 @@ def run_pipeline(
         print(f"Loading configured offline dataset: {_display_path(safe_cfg_fixture)}")
         raw_result = scanner.load_fixture(safe_cfg_fixture)
     else:
-        # Use target_url from config or fallback to synthetic sample
         resolved_target = config.get("target_url")
         if resolved_target:
             print(f"Scanning public GitHub target: {strip_control_chars(resolved_target)}")
-            try:
-                raw_result = scanner.scan_online(
-                    url=resolved_target,
-                    include_forks=resolved_include_forks,
-                    include_archived=resolved_include_archived,
-                    max_repos=resolved_max_repos,
-                )
-            except Exception as e:
-                print(f"[Notice] Online scan encountered: {redact_secrets(e, active_secrets)}")
-                fallback_fixture = os.path.join("examples", "synthetic_sample_org.json")
-                if os.path.isfile(fallback_fixture):
-                    print(f"[Fallback] Using synthetic dataset for demonstration: {_display_path(fallback_fixture)}")
-                    raw_result = scanner.load_fixture(fallback_fixture)
-                else:
-                    raise e
+            raw_result = scanner.scan_online(
+                url=resolved_target,
+                include_forks=resolved_include_forks,
+                include_archived=resolved_include_archived,
+                max_repos=resolved_max_repos,
+            )
         else:
-            fallback_fixture = os.path.join("examples", "synthetic_sample_org.json")
+            fallback_fixture = os.path.join(REPO_ROOT, "examples", "synthetic_sample_org.json")
             if os.path.isfile(fallback_fixture):
                 print(f"No target URL specified. Loading sample demonstration dataset: {_display_path(fallback_fixture)}")
                 raw_result = scanner.load_fixture(fallback_fixture)
@@ -257,6 +271,12 @@ def run_pipeline(
 
     repositories = raw_result.get("repositories", [])
     metadata = raw_result.get("metadata", {})
+    if metadata.get("is_offline_fixture"):
+        repositories = [
+            r for r in repositories
+            if (resolved_include_forks or not r.get("is_fork", False))
+            and (resolved_include_archived or not r.get("is_archived", False))
+        ][:resolved_max_repos]
     total_repos = len(repositories)
     print(f"Successfully processed {total_repos} repositories.")
 
@@ -279,24 +299,38 @@ def run_pipeline(
     print(f"Detected {len(graph_data.get('hub_repositories', []))} hub architectures and {graph_data.get('cross_cluster_edges_count', 0)} cross-domain links.")
 
     print("[Step 4/5] Generating structured Knowledge Base files (JSON, Markdown)...")
-    kb_gen = KnowledgeBaseGenerator(output_dir=resolved_out_dir)
-    kb_files = kb_gen.generate_all(
-        metadata=metadata,
-        clusters_data=clusters_data,
-        graph_data=graph_data,
-    )
-    print(f"Created: {_display_path(kb_files.get('knowledge_base_json'))}")
-    print(f"Created: {_display_path(kb_files.get('knowledge_graph_json'))}")
-    print(f"Created: {_display_path(kb_files.get('knowledge_base_md'))}")
+    kb_files: Dict[str, str] = {
+        "knowledge_base_json": "",
+        "knowledge_graph_json": "",
+        "knowledge_base_md": "",
+    }
+    if generate_json or generate_markdown:
+        kb_gen = KnowledgeBaseGenerator(output_dir=resolved_out_dir)
+        kb_files = kb_gen.generate_all(
+            metadata=metadata,
+            clusters_data=clusters_data,
+            graph_data=graph_data,
+            generate_json=generate_json,
+            generate_markdown=generate_markdown,
+        )
+        for key in ("knowledge_base_json", "knowledge_graph_json", "knowledge_base_md"):
+            if kb_files.get(key):
+                print(f"Created: {_display_path(kb_files[key])}")
+    else:
+        print("Skipped JSON and Markdown generation per output configuration.")
 
     print("[Step 5/5] Generating interactive summary dashboard...")
-    dash_gen = DashboardGenerator(output_dir=resolved_out_dir)
-    dash_path = dash_gen.generate(
-        metadata=metadata,
-        clusters_data=clusters_data,
-        graph_data=graph_data,
-    )
-    print(f"Created interactive dashboard: {_display_path(dash_path)}")
+    dash_path = ""
+    if generate_dashboard:
+        dash_gen = DashboardGenerator(output_dir=resolved_out_dir)
+        dash_path = dash_gen.generate(
+            metadata=metadata,
+            clusters_data=clusters_data,
+            graph_data=graph_data,
+        )
+        print(f"Created interactive dashboard: {_display_path(dash_path)}")
+    else:
+        print("Skipped dashboard generation per output configuration.")
 
     print("\nKnowledge base and summary dashboard generation completed successfully.")
     return {
@@ -325,8 +359,8 @@ def main():
     parser.add_argument(
         "--config", "-c",
         type=str,
-        default="scanner_config.json",
-        help="Path to configuration JSON file (default: scanner_config.json)"
+        default=None,
+        help="Path to configuration JSON file (default: scanner_config.json if present)"
     )
     parser.add_argument(
         "--fixture", "-f",
@@ -349,12 +383,13 @@ def main():
     parser.add_argument(
         "--max-repos",
         type=int,
-        default=100,
-        help="Maximum repositories to scan (default: 100, max: 1000)"
+        default=None,
+        help="Maximum repositories to scan (1-1000; defaults to config or 100)"
     )
     parser.add_argument(
         "--include-forks",
         action="store_true",
+        default=None,
         help="Include forked repositories in scan"
     )
     parser.add_argument(
@@ -366,8 +401,8 @@ def main():
     parser.add_argument(
         "--kb",
         type=str,
-        default="output/knowledge_base.json",
-        help="Path to knowledge_base.json for query resolution (default: output/knowledge_base.json)"
+        default=None,
+        help="Path to knowledge_base.json for query resolution (default: <output-dir>/knowledge_base.json)"
     )
     parser.add_argument(
         "--erase-user",
@@ -395,11 +430,16 @@ def main():
     )
 
     args = parser.parse_args()
-    cfg_secret = _peek_config_secret(args.config)
+    effective_config = (
+        args.config
+        if args.config is not None
+        else ("scanner_config.json" if os.path.isfile("scanner_config.json") else None)
+    )
+    cfg_secret = _peek_config_secret(effective_config)
     runtime_secrets = [args.token, cfg_secret, os.environ.get("GITHUB_TOKEN")]
 
     try:
-        if args.erase_user:
+        if args.erase_user is not None:
             erase_res = delete_user_data(
                 user_id=args.erase_user,
                 output_dir=args.output_dir or "output",
@@ -407,7 +447,7 @@ def main():
             print(json.dumps(erase_res, indent=2))
             return
 
-        if args.export_user:
+        if args.export_user is not None:
             export_res = export_user_data(
                 user_id=args.export_user,
                 output_dir=args.output_dir or "output",
@@ -416,11 +456,14 @@ def main():
             print(export_res["serialized"])
             return
 
-        if args.query:
-            if args.url or (args.fixture and not os.path.isfile(args.kb)):
-                run_pipeline(
+        if args.query is not None:
+            if not args.query.strip():
+                raise ValueError("Query string must not be empty.")
+            resolved_kb = args.kb
+            if args.url is not None or args.fixture is not None:
+                res = run_pipeline(
                     target_url=args.url,
-                    config_path=args.config,
+                    config_path=effective_config,
                     fixture_path=args.fixture,
                     output_dir=args.output_dir,
                     token=args.token,
@@ -428,12 +471,22 @@ def main():
                     include_forks=args.include_forks,
                     verbose=args.verbose,
                 )
-            query_knowledge_base(args.query, kb_path=args.kb)
+                if res.get("status") == "empty":
+                    raise ValueError("Scan produced 0 repositories; cannot run query.")
+                if resolved_kb is None:
+                    if not res.get("knowledge_base_json"):
+                        raise FileNotFoundError(
+                            "Knowledge base JSON was not generated (check output.generate_json configuration)."
+                        )
+                    resolved_kb = res["knowledge_base_json"]
+            elif resolved_kb is None and args.output_dir is not None:
+                resolved_kb = os.path.join(args.output_dir, "knowledge_base.json")
+            query_knowledge_base(args.query, kb_path=resolved_kb)
             return
 
         run_pipeline(
             target_url=args.url,
-            config_path=args.config,
+            config_path=effective_config,
             fixture_path=args.fixture,
             output_dir=args.output_dir,
             token=args.token,

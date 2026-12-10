@@ -58,10 +58,14 @@ _SECRET_PATTERNS = [
     re.compile(r"(?i)\b(bearer|token)\s+[A-Za-z0-9._~+/=-]{8,}"),
 ]
 
-# Heuristic detector for nested quantifiers / catastrophic backtracking patterns
-_NESTED_QUANTIFIER_RE = re.compile(
-    r"\([^)]*(?:\+|\*|\{\d*,\d*\})[^)]*\)\s*(?:\+|\*|\{\d*,\d*\})"
-)
+# Regex parser for AST-based ReDoS validation (Python 3.11+ re._parser, fallback sre_parse)
+_RE_PARSER = getattr(re, "_parser", None)
+if _RE_PARSER is None:  # pragma: no cover
+    import sre_parse as _RE_PARSER  # type: ignore[no-redef]
+
+_MAX_REGEX_FINITE_REPEAT = 100
+_MAX_REGEX_UNBOUNDED_PER_BRANCH = 3
+_MAX_REGEX_DEPTH = 10
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 _PLACEHOLDER_TOKEN_PATTERNS = [
@@ -125,7 +129,7 @@ def strip_control_chars(text: Any, allow_newlines: bool = False) -> str:
 
 
 def sanitize_http_url(url: Any, default: str = "#") -> str:
-    """Validate that a URL uses http:// or https:// with a non-empty host; otherwise return default."""
+    """Validate that a URL uses http:// or https:// with a valid host and no embedded credentials."""
     if not isinstance(url, str):
         return default
     cleaned = url.strip()
@@ -135,7 +139,12 @@ def sanitize_http_url(url: Any, default: str = "#") -> str:
         parsed = urllib.parse.urlsplit(cleaned)
     except ValueError:
         return default
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         return default
     return cleaned
 
@@ -145,6 +154,17 @@ def sanitize_hex_color(color: Any, default: str = "#3B82F6") -> str:
     if isinstance(color, str) and _HEX_COLOR_RE.match(color.strip()):
         return color.strip()
     return default
+
+
+def _get_protected_system_dirs() -> List[str]:
+    """Return platform-appropriate protected OS directories that artifacts must never target."""
+    dirs = list(_PROTECTED_SYSTEM_DIRS)
+    if os.name == "nt":
+        for env_var in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+            val = os.environ.get(env_var)
+            if val:
+                dirs.append(val)
+    return dirs
 
 
 def _is_within(path_real: str, dir_real: str) -> bool:
@@ -189,7 +209,7 @@ def validate_path_safe(
             raise ValueError(f"Refusing to write to symlink path: '{raw_path}'.")
 
         home_dir = os.path.expanduser("~")
-        sensitive_dirs = list(_PROTECTED_SYSTEM_DIRS) + [
+        sensitive_dirs = _get_protected_system_dirs() + [
             os.path.join(home_dir, ".ssh"),
             os.path.join(home_dir, ".gnupg"),
             os.path.join(home_dir, ".config", "gh"),
@@ -211,7 +231,7 @@ def assert_not_symlink_file(file_path: str) -> None:
 
 
 def write_text_safe(file_path: str, content: str) -> None:
-    """Write UTF-8 text to file_path while atomically refusing symlink targets via O_NOFOLLOW."""
+    """Write UTF-8 text (LF newlines) to file_path while atomically refusing symlink targets via O_NOFOLLOW."""
     assert_not_symlink_file(file_path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
@@ -223,14 +243,12 @@ def write_text_safe(file_path: str, content: str) -> None:
             raise ValueError(f"Refusing to overwrite symlink file: '{file_path}'.") from exc
         raise
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
         raise
+    with handle:
+        handle.write(content)
 
 
 def validate_config_schema(data: Any) -> Dict[str, Any]:
@@ -256,6 +274,15 @@ def validate_config_schema(data: Any) -> Dict[str, Any]:
         unknown_scan = set(scan_opts.keys()) - _ALLOWED_SCAN_OPTION_KEYS
         if unknown_scan:
             raise ValueError(f"Undefined 'scan_options' keys: {sorted(unknown_scan)}")
+        for bkey in ("include_forks", "include_archived"):
+            if bkey in scan_opts and not isinstance(scan_opts[bkey], bool):
+                raise ValueError(f"'scan_options.{bkey}' must be a boolean.")
+        if "max_repos" in scan_opts:
+            mr = scan_opts["max_repos"]
+            if isinstance(mr, bool) or not isinstance(mr, int) or mr <= 0 or mr > 1000:
+                raise ValueError("'scan_options.max_repos' must be an integer between 1 and 1000.")
+        if "offline_fixture" in scan_opts and not isinstance(scan_opts["offline_fixture"], str):
+            raise ValueError("'scan_options.offline_fixture' must be a string.")
 
     if "output" in cleaned:
         out_opts = cleaned["output"]
@@ -264,6 +291,13 @@ def validate_config_schema(data: Any) -> Dict[str, Any]:
         unknown_out = set(out_opts.keys()) - _ALLOWED_OUTPUT_KEYS
         if unknown_out:
             raise ValueError(f"Undefined 'output' keys: {sorted(unknown_out)}")
+        if "output_dir" in out_opts and (
+            not isinstance(out_opts["output_dir"], str) or not out_opts["output_dir"].strip()
+        ):
+            raise ValueError("'output.output_dir' must be a non-empty string.")
+        for bkey in ("generate_dashboard", "generate_markdown", "generate_json"):
+            if bkey in out_opts and not isinstance(out_opts[bkey], bool):
+                raise ValueError(f"'output.{bkey}' must be a boolean.")
 
     if "clustering_rules" in cleaned:
         rules = cleaned["clustering_rules"]
@@ -278,6 +312,9 @@ def validate_config_schema(data: Any) -> Dict[str, Any]:
                 raise ValueError(
                     f"Undefined keys in clustering rule at index {idx}: {sorted(unknown_rule)}"
                 )
+            for rkey in _ALLOWED_RULE_KEYS:
+                if rkey in rule and not isinstance(rule[rkey], str):
+                    raise ValueError(f"'clustering_rules[{idx}].{rkey}' must be a string.")
             validated_rules.append(rule)
         cleaned["clustering_rules"] = validated_rules
 
@@ -285,29 +322,98 @@ def validate_config_schema(data: Any) -> Dict[str, Any]:
 
 
 def load_json_limited(path: str, max_bytes: int = MAX_JSON_DATA_BYTES) -> Any:
-    """Safely load a UTF-8 JSON file after enforcing existence and a strict byte-size limit."""
+    """Safely load a UTF-8 JSON file (supporting optional BOM) enforcing a strict byte-size limit."""
     if not os.path.isfile(path):
         raise FileNotFoundError(f"JSON file not found: {path}")
-    size = os.path.getsize(path)
-    if size > max_bytes:
+    with open(path, "rb") as f:
+        raw = f.read(max_bytes + 1)
+    if len(raw) > max_bytes:
         raise ValueError(
             f"JSON file '{os.path.basename(path)}' exceeds maximum allowed size "
-            f"({size} bytes > {max_bytes} bytes)."
+            f"({max_bytes} bytes)."
         )
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    return json.loads(raw.decode("utf-8-sig"))
+
+
+def _is_safe_regex_ast(
+    nodes: Any,
+    in_repeat: bool = False,
+    depth: int = 0,
+) -> bool:
+    """Walk parsed regex AST and reject ReDoS-prone constructs."""
+    if depth > _MAX_REGEX_DEPTH:
+        return False
+
+    repeat_ops = {_RE_PARSER.MAX_REPEAT, _RE_PARSER.MIN_REPEAT}
+    if hasattr(_RE_PARSER, "POSSESSIVE_REPEAT"):
+        repeat_ops.add(_RE_PARSER.POSSESSIVE_REPEAT)
+    forbidden_ops = {
+        _RE_PARSER.GROUPREF,
+        _RE_PARSER.GROUPREF_EXISTS,
+        _RE_PARSER.ASSERT,
+        _RE_PARSER.ASSERT_NOT,
+    }
+
+    prev_was_multi_repeat = False
+    unbounded_in_seq = 0
+
+    for op, av in nodes:
+        if op in forbidden_ops:
+            return False
+
+        if op in repeat_ops:
+            min_c, max_c, sub = av
+            is_variable = (min_c != max_c) or (max_c == _RE_PARSER.MAXREPEAT) or (max_c > 1)
+            is_multi = (max_c == _RE_PARSER.MAXREPEAT) or (max_c > 1)
+
+            if in_repeat and is_variable:
+                return False
+            if max_c != _RE_PARSER.MAXREPEAT and max_c > _MAX_REGEX_FINITE_REPEAT:
+                return False
+            if is_multi and prev_was_multi_repeat:
+                return False
+            if max_c == _RE_PARSER.MAXREPEAT:
+                unbounded_in_seq += 1
+                if unbounded_in_seq > _MAX_REGEX_UNBOUNDED_PER_BRANCH:
+                    return False
+
+            if not _is_safe_regex_ast(sub, in_repeat=in_repeat or is_multi, depth=depth + 1):
+                return False
+            prev_was_multi_repeat = is_multi
+            continue
+
+        prev_was_multi_repeat = False
+
+        if op == _RE_PARSER.SUBPATTERN:
+            sub = av[-1]
+            if not _is_safe_regex_ast(sub, in_repeat=in_repeat, depth=depth + 1):
+                return False
+        elif op == _RE_PARSER.BRANCH:
+            if in_repeat:
+                return False
+            _, branches = av
+            for branch in branches:
+                if not _is_safe_regex_ast(branch, in_repeat=in_repeat, depth=depth + 1):
+                    return False
+
+    return True
 
 
 def validate_safe_regex(pattern: Any, max_len: int = MAX_REGEX_LENGTH) -> Optional[re.Pattern]:
     """
     Validate and pre-compile a user-supplied regex pattern.
-    Rejects overly long patterns, nested-quantifier ReDoS constructs, and invalid syntax.
+    Rejects overly long patterns, nested quantifiers, repeated alternations,
+    backreferences, lookarounds, chained repeats, and invalid syntax.
     """
     if not isinstance(pattern, str):
         return None
     if not pattern or len(pattern) > max_len:
         return None
-    if _NESTED_QUANTIFIER_RE.search(pattern):
+    try:
+        parsed = _RE_PARSER.parse(pattern)
+    except re.error:
+        return None
+    if not _is_safe_regex_ast(parsed):
         return None
     try:
         return re.compile(pattern, re.IGNORECASE)
@@ -354,6 +460,19 @@ def _repo_belongs_to_user(repo: Dict[str, Any], user_lower: str) -> bool:
     return False
 
 
+def _neutralize_csv_cell(value: Any) -> str:
+    """Prefix spreadsheet formula triggers so exported CSV cells cannot execute formulas."""
+    text = "" if value is None else str(value)
+    if not text:
+        return ""
+    stripped = text.lstrip(" ")
+    if text[0] in ("=", "+", "-", "@", "\t", "\r") or (
+        stripped and stripped[0] in ("=", "+", "-", "@")
+    ):
+        return "'" + text
+    return text
+
+
 def export_user_data(
     user_id: str,
     output_dir: str = "output",
@@ -376,6 +495,12 @@ def export_user_data(
     safe_dir = validate_path_safe(output_dir, for_write=False)
     kb_path = os.path.join(safe_dir, "knowledge_base.json")
     if not os.path.isfile(kb_path):
+        empty_payload = {
+            "user_id": clean_uid,
+            "metadata": {},
+            "record_count": 0,
+            "records": [],
+        }
         return {
             "user_id": clean_uid,
             "matched_owner": False,
@@ -383,7 +508,7 @@ def export_user_data(
             "metadata": {},
             "records": [],
             "format": fmt_lower,
-            "serialized": "[]" if fmt_lower == "json" else "",
+            "serialized": json.dumps(empty_payload, indent=2) if fmt_lower == "json" else "",
         }
 
     kb_data = load_json_limited(kb_path, max_bytes=MAX_JSON_DATA_BYTES)
@@ -435,7 +560,7 @@ def export_user_data(
                 val = r.get(k, "")
                 if isinstance(val, list):
                     val = ";".join(str(x) for x in val)
-                row[k] = val
+                row[k] = _neutralize_csv_cell(val)
             writer.writerow(row)
         serialized = buf.getvalue()
 
@@ -540,6 +665,13 @@ def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]
         clusters_data=clusters_data,
         graph_data=graph_data,
     )
+    removed_files = []
+    export_path = os.path.join(safe_dir, "knowledge_base_export.json")
+    if os.path.lexists(export_path):
+        assert_not_symlink_file(export_path)
+        os.remove(export_path)
+        removed_files.append(export_path)
+
     regenerated = [
         kb_files["knowledge_base_json"],
         kb_files["knowledge_graph_json"],
@@ -550,7 +682,7 @@ def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]
         "user_id": clean_uid,
         "purged": True,
         "deleted_repositories": deleted_count,
-        "removed_files": [],
+        "removed_files": removed_files,
         "regenerated_files": regenerated,
     }
 

@@ -43,6 +43,8 @@ def _assert_safe_api_url(url: str, check_dns: bool = False) -> None:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() != "https":
         raise ValueError(f"Blocked non-HTTPS API URL scheme: '{parsed.scheme}'")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Blocked API URL containing embedded userinfo credentials.")
     host = (parsed.hostname or "").lower()
     if host != ALLOWED_API_HOST:
         raise ValueError(f"Blocked outbound request to disallowed host: '{host}'")
@@ -106,6 +108,10 @@ class GitHubScanner:
             parsed = urllib.parse.urlsplit(cleaned)
             if parsed.scheme.lower() not in ("http", "https"):
                 raise ValueError(f"Unsupported URL scheme '{parsed.scheme}': only http/https github.com URLs are allowed.")
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("GitHub target URL must not contain embedded credentials.")
+            if parsed.port not in (None, 80, 443):
+                raise ValueError(f"Unsupported port '{parsed.port}' in GitHub URL.")
             host = (parsed.hostname or "").lower()
             if host not in ALLOWED_GITHUB_HOSTS:
                 raise ValueError(f"Unsupported host '{host}': only github.com targets are allowed.")
@@ -113,7 +119,7 @@ class GitHubScanner:
                 raise ValueError("GitHub target URL must not contain query parameters or fragments.")
             path = parsed.path
         else:
-            if ":" in cleaned or "?" in cleaned or "#" in cleaned:
+            if any(ch in cleaned for ch in (":", "@", "?", "#")):
                 raise ValueError(f"Invalid GitHub URL or identifier: '{url}'")
             raw_parts = [p for p in cleaned.split("/") if p]
             if not raw_parts:
@@ -145,18 +151,20 @@ class GitHubScanner:
         if len(raw_segments) == 1:
             return ("owner", owner, None)
 
-        repo_name = raw_segments[1]
-        if repo_name in (".", "..") or not _REPO_RE.match(repo_name):
-            raise ValueError(f"Invalid GitHub repository name: '{repo_name}'")
+        raw_repo_name = raw_segments[1]
+        repo_name = raw_repo_name[:-4] if raw_repo_name.lower().endswith(".git") else raw_repo_name
+        if not repo_name or repo_name in (".", "..") or not _REPO_RE.match(repo_name):
+            raise ValueError(f"Invalid GitHub repository name: '{raw_repo_name}'")
 
         return ("repo", owner, repo_name)
 
     def _build_opener(self) -> urllib.request.OpenerDirector:
-        """Build an HTTPS-only opener with TLS >= 1.2 and restricted redirect handling."""
+        """Build a direct HTTPS-only opener (no ambient proxy) with TLS >= 1.2 and restricted redirects."""
         ssl_ctx = ssl.create_default_context()
         ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        proxy_handler = urllib.request.ProxyHandler({})
         https_handler = urllib.request.HTTPSHandler(context=ssl_ctx)
-        return urllib.request.build_opener(https_handler, _SafeGitHubRedirectHandler())
+        return urllib.request.build_opener(proxy_handler, https_handler, _SafeGitHubRedirectHandler())
 
     def _make_api_request(self, url: str) -> Tuple[int, Any, Dict[str, str]]:
         """Perform a hardened HTTPS GET request against the GitHub REST API."""
@@ -214,7 +222,7 @@ class GitHubScanner:
         """
         Scan any live public GitHub URL (organization, user, or single repository).
         """
-        if not isinstance(max_repos, int) or max_repos <= 0:
+        if isinstance(max_repos, bool) or not isinstance(max_repos, int) or max_repos <= 0:
             raise ValueError("max_repos must be a positive integer.")
         bounded_max_repos = min(max_repos, MAX_ALLOWED_REPOS)
 
@@ -255,10 +263,11 @@ class GitHubScanner:
             page = 1
             is_org = True
             while len(repos) < bounded_max_repos and page <= MAX_PAGES:
-                api_url = f"https://api.github.com/orgs/{owner_q}/repos?per_page=100&page={page}&sort=updated"
+                endpoint = "orgs" if is_org else "users"
+                api_url = f"https://api.github.com/{endpoint}/{owner_q}/repos?per_page=100&page={page}&sort=updated"
                 status, data, headers = self._make_api_request(api_url)
 
-                if status == 404 and page == 1:
+                if status == 404 and page == 1 and is_org:
                     # Fallback to user repos if org returned 404
                     is_org = False
                     api_url = f"https://api.github.com/users/{owner_q}/repos?per_page=100&page={page}&sort=updated"
@@ -272,9 +281,19 @@ class GitHubScanner:
                         )
                     if page == 1 and status == 404:
                         raise ValueError(f"GitHub public account '{owner}' not found as an organization or user.")
-                    break
+                    err_msg = redact_secrets(
+                        data.get("error", "Unknown error") if isinstance(data, dict) else "Unknown error",
+                        [self.token],
+                    )
+                    raise RuntimeError(
+                        f"GitHub API request failed for '{owner}' on page {page} (HTTP {status}): {err_msg}"
+                    )
 
-                if not isinstance(data, list) or len(data) == 0:
+                if not isinstance(data, list):
+                    raise RuntimeError(
+                        f"Unexpected GitHub API payload for '{owner}' on page {page}: expected repository list."
+                    )
+                if len(data) == 0:
                     break
 
                 for raw_repo in data:
@@ -395,18 +414,30 @@ class GitHubScanner:
         if isinstance(raw_deps, dict):
             dependencies = [str(k)[:256] for k in list(raw_deps.keys())[:MAX_TOPIC_ITEMS]]
         elif isinstance(raw_deps, list):
-            dependencies = [str(d)[:256] for d in raw_deps[:MAX_TOPIC_ITEMS] if isinstance(d, (str, int))]
+            dependencies = [
+                str(d)[:256]
+                for d in raw_deps[:MAX_TOPIC_ITEMS]
+                if isinstance(d, (str, int)) and not isinstance(d, bool)
+            ]
         else:
             dependencies = []
 
         tags = sorted(
-            set(str(t).lower()[:128] for t in topics[:MAX_TOPIC_ITEMS] if isinstance(t, (str, int)))
+            set(
+                str(t).lower()[:128]
+                for t in topics[:MAX_TOPIC_ITEMS]
+                if isinstance(t, (str, int)) and not isinstance(t, bool)
+            )
         )
 
         # Automatically extract tech stack from language, topics, and description
         raw_tech = raw.get("tech_stack", [])
         tech_set = (
-            set(str(t)[:128] for t in raw_tech[:MAX_TOPIC_ITEMS] if isinstance(t, (str, int)))
+            set(
+                str(t)[:128]
+                for t in raw_tech[:MAX_TOPIC_ITEMS]
+                if isinstance(t, (str, int)) and not isinstance(t, bool)
+            )
             if isinstance(raw_tech, list)
             else set()
         )

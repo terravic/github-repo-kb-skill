@@ -49,6 +49,11 @@ from scripts.clusterer import RepositoryClusterer
 from scripts.security_utils import MAX_JSON_DATA_BYTES, load_json_limited, validate_path_safe
 
 
+def _word_match(term: str, text: str) -> bool:
+    """Match a keyword on token boundaries, supporting symbols like 'c++' and 'c#'."""
+    return bool(re.search(r"(?:^|[^a-z0-9_])" + re.escape(term) + r"(?:$|[^a-z0-9_])", text))
+
+
 class RepositoryQueryEngine:
     """Matches user capability queries against repository metadata and returns ranked recommendations."""
 
@@ -115,9 +120,12 @@ class RepositoryQueryEngine:
                 "candidates": [],
             }
 
-        # Tokenize query into keywords
-        raw_tokens = re.findall(r"\b[a-zA-Z0-9_\-\.\+]+\b", cleaned_query)
-        search_terms = [t for t in raw_tokens if t not in STOP_WORDS and len(t) > 1]
+        # Tokenize query into keywords (preserving tokens with trailing '+'/'#' such as c++ and c#)
+        raw_tokens = [
+            tok.rstrip(".-")
+            for tok in re.findall(r"[a-z0-9][a-z0-9_\-\.\+#]*", cleaned_query)
+        ]
+        search_terms = [t for t in raw_tokens if t and t not in STOP_WORDS and len(t) > 1]
 
         if not search_terms:
             return {
@@ -129,12 +137,6 @@ class RepositoryQueryEngine:
             }
 
         specific_terms = [t for t in search_terms if t not in GENERIC_TERMS]
-
-        # Expand search terms with synonyms
-        expanded_terms = set(search_terms)
-        for term in search_terms:
-            if term in SYNONYMS:
-                expanded_terms.update(SYNONYMS[term])
 
         scored_results: List[Tuple[float, Dict[str, Any], List[str], int]] = []
 
@@ -174,7 +176,7 @@ class RepositoryQueryEngine:
                     score += val
                     reasons.append(f"Repository name matches '{matched_syn}' (related to '{term}')")
                     term_matched = True
-                elif term in repo_name:
+                elif len(term) >= 3 and term in repo_name:
                     val = 1.0 if is_generic else 3.5
                     score += val
                     reasons.append(f"Repository name contains keyword '{term}'")
@@ -213,27 +215,27 @@ class RepositoryQueryEngine:
                     term_matched = True
 
                 # 5. Description match
-                if re.search(r"\b" + re.escape(term) + r"\b", repo_desc):
+                if _word_match(term, repo_desc):
                     val = 1.0 if is_generic else 3.5
                     score += val
                     reasons.append(f"Description mentions '{term}'")
                     term_matched = True
-                elif any(re.search(r"\b" + re.escape(syn) + r"\b", repo_desc) for syn in synonyms):
-                    matched_syn = next(syn for syn in synonyms if re.search(r"\b" + re.escape(syn) + r"\b", repo_desc))
+                elif any(_word_match(syn, repo_desc) for syn in synonyms):
+                    matched_syn = next(syn for syn in synonyms if _word_match(syn, repo_desc))
                     val = 0.5 if is_generic else 2.5
                     score += val
                     reasons.append(f"Description mentions '{matched_syn}' (related to '{term}')")
                     term_matched = True
 
                 # 6. Readme summary match
-                if re.search(r"\b" + re.escape(term) + r"\b", readme):
+                if _word_match(term, readme):
                     val = 0.5 if is_generic else 2.0
                     score += val
                     reasons.append(f"Readme mentions '{term}'")
                     term_matched = True
 
                 # 7. Cluster domain match
-                if term in cluster_name:
+                if _word_match(term, cluster_name):
                     val = 0.5 if is_generic else 2.0
                     score += val
                     reasons.append(f"Belongs to domain '{term}'")
@@ -252,7 +254,11 @@ class RepositoryQueryEngine:
         scored_results.sort(key=lambda x: x[0], reverse=True)
 
         if not scored_results or scored_results[0][0] < min_score_threshold:
-            available_domains = [c.get("name") for c in self.clusters]
+            available_domains = [
+                c["name"].strip()
+                for c in self.clusters
+                if isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"].strip()
+            ]
             domain_list_str = ", ".join(available_domains) if available_domains else "None"
             return {
                 "matched": False,

@@ -121,8 +121,9 @@ class DashboardGenerator:
             "form-action 'none';"
         )
 
-        owner_name = str(data.get("metadata", {}).get("owner", "") or "")
-        target_url = str(data.get("metadata", {}).get("input_url", "") or "")
+        meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        owner_name = str(meta.get("owner", "") or "")
+        target_url = str(meta.get("input_url", "") or "")
 
         if not target_url or target_url == "GitHub Target":
             target_display = "Target: None (Enter a GitHub URL above to scan)"
@@ -1559,6 +1560,67 @@ class DashboardGenerator:
       "tell", "show", "give", "help", "about", "handling", "suited"
     ]);
 
+    const SYNONYMS = {
+      auth: ["authentication", "oauth", "oauth2", "oidc", "login", "identity", "jwt", "rbac", "security", "sso"],
+      authentication: ["auth", "oauth", "oauth2", "oidc", "login", "identity", "jwt", "security"],
+      login: ["auth", "authentication", "oauth", "identity", "session", "signin"],
+      sdk: ["client", "library", "bindings", "api-client"],
+      client: ["sdk", "library", "frontend", "ui"],
+      ui: ["frontend", "portal", "dashboard", "interface", "react", "vue", "web"],
+      dashboard: ["ui", "portal", "frontend", "console", "admin"],
+      database: ["db", "sql", "postgres", "postgresql", "redis", "warehouse", "store"],
+      stream: ["streaming", "kafka", "pipeline", "queue", "events", "real-time"],
+      streaming: ["stream", "kafka", "pipeline", "events", "real-time"],
+      ai: ["ml", "model", "llm", "embeddings", "rag", "neural", "deep-learning"],
+      ml: ["ai", "model", "inference", "prediction", "anomaly"],
+      infra: ["infrastructure", "terraform", "kubernetes", "k8s", "helm", "devops", "deploy"],
+      infrastructure: ["infra", "terraform", "kubernetes", "k8s", "helm", "devops", "cloud"],
+      docs: ["documentation", "spec", "guide", "tutorial", "rfc", "openapi"],
+      documentation: ["docs", "spec", "guide", "reference"]
+    };
+
+    const SYNTHETIC_DEMO_REPOS = [
+      { id: 101, name: "sample-api-gateway", language: "Go", stargazers_count: 482, forks_count: 65, open_issues_count: 12, topics: ["gateway", "proxy", "core-service", "router", "grpc"], description: "Edge reverse proxy and authentication gateway routing traffic to core microservices." },
+      { id: 102, name: "sample-auth-service", language: "Go", stargazers_count: 612, forks_count: 94, open_issues_count: 8, topics: ["auth", "authentication", "oauth2", "oidc", "security", "jwt", "rbac"], description: "OAuth2 / OIDC identity provider, JWT token manager, and RBAC service." },
+      { id: 103, name: "sample-patient-records", language: "Go", stargazers_count: 340, forks_count: 42, open_issues_count: 6, topics: ["medical", "healthcare", "clinical", "patient", "ehr", "fhir", "hipaa"], description: "Electronic health record (EHR/EMR) service with HL7 FHIR interoperability." },
+      { id: 104, name: "sample-telehealth-portal", language: "TypeScript", stargazers_count: 295, forks_count: 38, open_issues_count: 10, topics: ["medical", "healthcare", "telehealth", "patient", "clinical", "portal", "react"], description: "Clinical patient and physician portal for telemedicine appointments." },
+      { id: 105, name: "sample-genomics-pipeline", language: "Python", stargazers_count: 510, forks_count: 76, open_issues_count: 15, topics: ["genomics", "bioinformatics", "dna", "sequencing", "biology"], description: "High-throughput bioinformatics pipeline for DNA/RNA sequencing analysis." },
+      { id: 106, name: "sample-clinical-trials", language: "Python", stargazers_count: 230, forks_count: 25, open_issues_count: 4, topics: ["clinical-trials", "pharma", "biomarker", "laboratory", "bioinformatics"], description: "Life sciences research platform for managing clinical trials and biomarkers." },
+      { id: 107, name: "sample-billing-engine", language: "Python", stargazers_count: 328, forks_count: 41, open_issues_count: 14, topics: ["billing", "payment", "invoice", "subscription", "checkout", "finance"], description: "Subscription lifecycle, invoice generation, and payment webhook service." },
+      { id: 108, name: "sample-ai-engine", language: "Python", stargazers_count: 845, forks_count: 132, open_issues_count: 21, topics: ["ai", "ml", "embeddings", "rag", "llm", "inference"], description: "LLM inference orchestrator, vector embeddings pipeline, and anomaly model." },
+      { id: 109, name: "sample-data-pipeline", language: "Python", stargazers_count: 419, forks_count: 58, open_issues_count: 9, topics: ["pipeline", "etl", "kafka", "flink", "analytics", "warehouse"], description: "Distributed streaming pipeline and ETL workers aggregating telemetry events." },
+      { id: 110, name: "sample-user-service", language: "Go", stargazers_count: 275, forks_count: 32, open_issues_count: 5, topics: ["user-service", "tenancy", "membership", "tenant", "organization"], description: "User profiles, tenant management, and organization membership service." },
+      { id: 111, name: "sample-notification-service", language: "Go", stargazers_count: 190, forks_count: 22, open_issues_count: 3, topics: ["notification", "email", "sms", "dispatch"], description: "Multi-channel notification dispatcher for email, SMS, and webhook alerts." },
+      { id: 112, name: "sample-python-sdk", language: "Python", stargazers_count: 365, forks_count: 47, open_issues_count: 7, topics: ["sdk", "cli", "client-library", "tooling"], description: "Python SDK and CLI client for platform API automation and data workflows." },
+      { id: 113, name: "sample-js-sdk", language: "TypeScript", stargazers_count: 420, forks_count: 63, open_issues_count: 11, topics: ["sdk", "client-library", "typescript", "tooling"], description: "TypeScript and JavaScript client SDK for integrating with platform APIs." },
+      { id: 114, name: "sample-infrastructure", language: "HCL", stargazers_count: 560, forks_count: 88, open_issues_count: 16, topics: ["infra", "infrastructure", "terraform", "kubernetes", "k8s", "helm", "docker"], description: "Terraform modules, Kubernetes Helm charts, and CI/CD cloud pipelines." },
+      { id: 115, name: "sample-common-lib", language: "Go", stargazers_count: 310, forks_count: 35, open_issues_count: 2, topics: ["utils", "common", "core-lib", "shared", "proto", "schemas"], description: "Shared utilities, protocol buffer contracts, and database helpers." },
+      { id: 116, name: "sample-architecture-docs", language: "Markdown", stargazers_count: 180, forks_count: 19, open_issues_count: 1, topics: ["docs", "documentation", "spec", "architecture", "rfc"], description: "System architecture blueprints, RFCs, and developer documentation." }
+    ].map(r => ({ ...r, full_name: "sample-platform/" + r.name, html_url: "https://github.com/sample-platform/" + r.name }));
+
+    function escapeRegExp(str) {
+      return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function wordMatch(term, text) {
+      if (!term || !text) return false;
+      const re = new RegExp('(?:^|[^a-z0-9_])' + escapeRegExp(term) + '(?:$|[^a-z0-9_])');
+      return re.test(text);
+    }
+
+    function tokenizeForCluster(text) {
+      const raw = (String(text || '').toLowerCase().match(/[a-z0-9][a-z0-9_-]*/g) || []);
+      const out = new Set(raw);
+      raw.forEach(tok => {
+        if (tok.includes('-') || tok.includes('_')) {
+          tok.split(/[-_]+/).forEach(part => {
+            if (part) out.add(part);
+          });
+        }
+      });
+      return out;
+    }
+
     /* Security & Rendering Sanitization Helpers */
     function escapeHtml(value) {
       if (value === null || value === undefined) return '';
@@ -1577,7 +1639,12 @@ class DashboardGenerator:
       if (!trimmed) return '#';
       try {
         const parsed = new URL(trimmed);
-        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        if (
+          (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+          parsed.hostname &&
+          !parsed.username &&
+          !parsed.password
+        ) {
           return parsed.href;
         }
       } catch (e) {
@@ -3288,8 +3355,9 @@ class DashboardGenerator:
         return;
       }
 
-      const rawTokens = (query.toLowerCase().match(/\b[a-zA-Z0-9_\-\.\+]+\b/g) || []);
-      const searchTerms = rawTokens.filter(t => !STOP_WORDS.has(t) && t.length > 1);
+      const rawTokens = (query.toLowerCase().match(/[a-z0-9][a-z0-9_\-\.\+#]*/g) || [])
+        .map(t => t.replace(/[.-]+$/, ''));
+      const searchTerms = rawTokens.filter(t => t && !STOP_WORDS.has(t) && t.length > 1);
       const specificTerms = searchTerms.filter(t => !GENERIC_TERMS.has(t));
 
       const repos = KB_DATA.repositories || [];
@@ -3313,31 +3381,54 @@ class DashboardGenerator:
           reasons.push('Exact phrase match in repository description or title');
         }
 
+        const nameParts = new Set([...name.split('-'), ...name.split('_'), name]);
+
         searchTerms.forEach(term => {
           const isGen = GENERIC_TERMS.has(term);
+          const synonyms = SYNONYMS[term] || [];
           let matched = false;
 
-          const nameParts = new Set([...name.split('-'), ...name.split('_'), name]);
           if (nameParts.has(term)) {
             score += isGen ? 2.0 : 6.0;
             reasons.push(`Repository name includes '${term}'`);
             matched = true;
-          } else if (name.includes(term)) {
-            score += isGen ? 1.0 : 3.5;
-            reasons.push(`Repository name contains '${term}'`);
-            matched = true;
+          } else {
+            const nameSyn = synonyms.find(syn => nameParts.has(syn));
+            if (nameSyn) {
+              score += isGen ? 1.5 : 5.0;
+              reasons.push(`Repository name matches '${nameSyn}' (related to '${term}')`);
+              matched = true;
+            } else if (term.length >= 3 && name.includes(term)) {
+              score += isGen ? 1.0 : 3.5;
+              reasons.push(`Repository name contains '${term}'`);
+              matched = true;
+            }
           }
 
           if (topics.includes(term)) {
             score += isGen ? 1.5 : 5.0;
             reasons.push(`Topic tag matches '${term}'`);
             matched = true;
+          } else {
+            const topicSyn = synonyms.find(syn => topics.includes(syn));
+            if (topicSyn) {
+              score += isGen ? 1.0 : 4.0;
+              reasons.push(`Topic tag matches '${topicSyn}' (related to '${term}')`);
+              matched = true;
+            }
           }
 
           if (tech.includes(term)) {
             score += isGen ? 1.5 : 4.0;
             reasons.push(`Tech stack includes '${term}'`);
             matched = true;
+          } else {
+            const techSyn = synonyms.find(syn => tech.includes(syn));
+            if (techSyn) {
+              score += isGen ? 1.0 : 3.5;
+              reasons.push(`Tech stack includes '${techSyn}' (related to '${term}')`);
+              matched = true;
+            }
           }
 
           if (term === lang) {
@@ -3346,19 +3437,26 @@ class DashboardGenerator:
             matched = true;
           }
 
-          if (desc.includes(term)) {
+          if (wordMatch(term, desc)) {
             score += isGen ? 1.0 : 3.5;
             reasons.push(`Description mentions '${term}'`);
             matched = true;
+          } else {
+            const descSyn = synonyms.find(syn => wordMatch(syn, desc));
+            if (descSyn) {
+              score += isGen ? 0.5 : 2.5;
+              reasons.push(`Description mentions '${descSyn}' (related to '${term}')`);
+              matched = true;
+            }
           }
 
-          if (readme.includes(term)) {
+          if (wordMatch(term, readme)) {
             score += isGen ? 0.5 : 2.0;
             reasons.push(`Readme mentions '${term}'`);
             matched = true;
           }
 
-          if (cluster.includes(term)) {
+          if (wordMatch(term, cluster)) {
             score += isGen ? 0.5 : 2.0;
             reasons.push(`Belongs to domain '${term}'`);
             matched = true;
@@ -3380,7 +3478,10 @@ class DashboardGenerator:
       finalResults.sort((a, b) => b.score - a.score);
 
       if (finalResults.length === 0 || finalResults[0].score < 3.5) {
-        const domainNames = (KB_DATA.clusters || []).map(c => c.name).join(', ');
+        const domainNames = (KB_DATA.clusters || [])
+          .map(c => (c && typeof c.name === 'string' ? c.name.trim() : ''))
+          .filter(Boolean)
+          .join(', ');
         area.innerHTML = `
           <div class="matcher-no-match">
             <div style="font-weight: 700; color: var(--danger-text); margin-bottom: 6px; font-size: 1rem;">[NO MATCH] No matching repository found</div>
@@ -3577,16 +3678,24 @@ class DashboardGenerator:
 
     function renderRepoTable() {
       const repos = KB_DATA.repositories || [];
+      const nodeById = new Map(((KB_DATA.graph && KB_DATA.graph.nodes) || []).map(n => [String(n.id), n]));
       const tbody = document.getElementById('repo-table-body');
       if (!tbody) return;
 
       tbody.innerHTML = repos.map(r => {
-        const connections = r.centrality_score ? ((r.in_degree || 0) + (r.out_degree || 0)) : 0;
-        const roleHtml = r.is_hub
-          ? '<span class="badge badge-hub">[HUB]</span>'
-          : (r.is_bridge ? '<span class="badge badge-bridge">[BRIDGE]</span>' : '<span style="color: var(--text-dim);">-</span>');
+        const gNode = nodeById.get(String(r.id)) || {};
+        const connections = gNode.total_degree !== undefined
+          ? gNode.total_degree
+          : ((gNode.in_degree || 0) + (gNode.out_degree || 0));
+        const roleBadges = [];
+        if (gNode.is_hub) roleBadges.push('<span class="badge badge-hub">[HUB]</span>');
+        if (gNode.is_bridge) roleBadges.push('<span class="badge badge-bridge">[BRIDGE]</span>');
+        const roleHtml = roleBadges.length > 0
+          ? roleBadges.join(' ')
+          : '<span style="color: var(--text-dim);">-</span>';
+        const topicsAttr = (r.topics || []).map(t => String(t).toLowerCase()).join(' ');
         return `
-        <tr data-name="${escapeHtml((r.name || '').toLowerCase())}" data-cluster="${escapeHtml(String(r.cluster_id || ''))}" data-lang="${escapeHtml((r.primary_language || '').toLowerCase())}">
+        <tr data-name="${escapeHtml((r.name || '').toLowerCase())}" data-cluster="${escapeHtml(String(r.cluster_id || ''))}" data-lang="${escapeHtml((r.primary_language || '').toLowerCase())}" data-topics="${escapeHtml(topicsAttr)}">
           <td>
             <strong>${renderSafeLinkHtml(r.html_url, r.name || 'repository')}</strong>
             <div style="font-size: 0.78rem; color: var(--text-muted); max-width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(r.description || '')}</div>
@@ -3602,7 +3711,7 @@ class DashboardGenerator:
     }
 
     function filterRepoTable() {
-      const query = (document.getElementById('repo-table-search').value || '').toLowerCase();
+      const query = (document.getElementById('repo-table-search').value || '').trim().toLowerCase();
       const cluster = document.getElementById('table-cluster-filter').value;
       const rows = document.querySelectorAll('#repo-table-body tr');
 
@@ -3610,8 +3719,9 @@ class DashboardGenerator:
         const name = row.getAttribute('data-name') || '';
         const rCluster = row.getAttribute('data-cluster') || '';
         const lang = row.getAttribute('data-lang') || '';
+        const topics = row.getAttribute('data-topics') || '';
 
-        const matchesQuery = name.includes(query) || lang.includes(query);
+        const matchesQuery = !query || name.includes(query) || lang.includes(query) || topics.includes(query);
         const matchesCluster = (cluster === 'all' || rCluster === cluster);
 
         row.style.display = (matchesQuery && matchesCluster) ? '' : 'none';
@@ -3635,15 +3745,17 @@ class DashboardGenerator:
         th.setAttribute('aria-sort', idx === colIndex ? (repoSortAsc ? 'ascending' : 'descending') : 'none');
       });
 
+      const isNumericCol = colIndex === 3 || colIndex === 4;
       rows.sort((a, b) => {
         const cellA = a.children[colIndex].textContent.trim();
         const cellB = b.children[colIndex].textContent.trim();
 
-        const numA = parseFloat(cellA);
-        const numB = parseFloat(cellB);
-
-        if (!isNaN(numA) && !isNaN(numB)) {
-          return repoSortAsc ? numA - numB : numB - numA;
+        if (isNumericCol) {
+          const numA = Number(cellA);
+          const numB = Number(cellB);
+          if (!Number.isNaN(numA) && !Number.isNaN(numB)) {
+            return repoSortAsc ? numA - numB : numB - numA;
+          }
         }
         return repoSortAsc ? cellA.localeCompare(cellB) : cellB.localeCompare(cellA);
       });
@@ -3684,7 +3796,7 @@ class DashboardGenerator:
     /* Hardened Client-Side Live Scanning */
     function parseClientGitHubTarget(rawInput) {
       const cleaned = (rawInput || '').trim();
-      if (!cleaned || /\s/.test(cleaned) || cleaned.includes('?') || cleaned.includes('#') || cleaned.includes('..')) {
+      if (!cleaned || /[\s?#%\\]/.test(cleaned) || cleaned.includes('..')) {
         return null;
       }
 
@@ -3697,37 +3809,43 @@ class DashboardGenerator:
           return null;
         }
         if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+        if (parsed.username || parsed.password) return null;
+        if (parsed.port && parsed.port !== '80' && parsed.port !== '443') return null;
         const host = parsed.hostname.toLowerCase();
         if (host !== 'github.com' && host !== 'www.github.com') return null;
         if (parsed.search || parsed.hash) return null;
         pathPart = parsed.pathname.replace(/^\/+|\/+$/g, '');
       } else {
-        let stripped = cleaned.replace(/^www\./i, '');
-        if (/^github\.com\//i.test(stripped)) {
-          stripped = stripped.slice('github.com/'.length);
-        } else if (stripped.includes(':') || stripped.includes('.')) {
+        if (cleaned.includes(':') || cleaned.includes('@')) return null;
+        const rawParts = cleaned.split('/').filter(Boolean);
+        if (rawParts.length === 0) return null;
+        const firstLower = rawParts[0].toLowerCase();
+        if (firstLower === 'github.com' || firstLower === 'www.github.com') {
+          pathPart = rawParts.slice(1).join('/');
+        } else if (rawParts[0].includes('.')) {
           return null;
+        } else {
+          pathPart = cleaned;
         }
-        pathPart = stripped.replace(/^\/+|\/+$/g, '');
       }
 
-      const parts = pathPart.split('/').filter(Boolean);
+      let parts = pathPart.split('/').filter(Boolean);
+      if (parts.some(seg => seg === '.' || seg === '..')) return null;
+      if (parts.length > 0 && (parts[0].toLowerCase() === 'orgs' || parts[0].toLowerCase() === 'users')) {
+        parts = parts.slice(1);
+      }
+      if (parts.length >= 2 && parts[parts.length - 1].toLowerCase() === 'repositories') {
+        parts = parts.slice(0, -1);
+      }
       if (parts.length === 0) return null;
-      let owner = parts[0];
-      let repoName = null;
 
-      if (owner === 'orgs' || owner === 'users') {
-        if (parts.length < 2) return null;
-        owner = parts[1];
-        repoName = parts.length >= 3 ? parts[2] : null;
-      } else if (parts.length >= 2) {
-        repoName = parts[1];
-      }
-
+      const owner = parts[0];
       if (!OWNER_RE.test(owner)) return null;
+
+      let repoName = parts.length >= 2 ? parts[1] : null;
       if (repoName !== null) {
-        if (repoName.endsWith('.git')) repoName = repoName.slice(0, -4);
-        if (repoName === '.' || repoName === '..' || !REPO_RE.test(repoName)) return null;
+        if (repoName.toLowerCase().endsWith('.git')) repoName = repoName.slice(0, -4);
+        if (!repoName || repoName === '.' || repoName === '..' || !REPO_RE.test(repoName)) return null;
       }
 
       return { owner, repoName };
@@ -3740,7 +3858,13 @@ class DashboardGenerator:
       } catch (e) {
         throw new Error('Invalid API URL');
       }
-      if (parsedUrl.protocol !== 'https:' || parsedUrl.hostname.toLowerCase() !== 'api.github.com') {
+      if (
+        parsedUrl.protocol !== 'https:' ||
+        parsedUrl.hostname.toLowerCase() !== 'api.github.com' ||
+        parsedUrl.username ||
+        parsedUrl.password ||
+        (parsedUrl.port && parsedUrl.port !== '443')
+      ) {
         throw new Error('Disallowed API endpoint');
       }
       const controller = new AbortController();
@@ -3789,12 +3913,17 @@ class DashboardGenerator:
           const res = await fetchWithTimeout(`https://api.github.com/repos/${encOwner}/${encRepo}`);
           if (res.status === 200) {
             const rawRepo = await res.json();
-            if (rawRepo && typeof rawRepo === 'object' && !Array.isArray(rawRepo)) {
-              processClientRepos(owner, input, [rawRepo]);
-              showToast(`Successfully loaded repository ${owner}/${repoName}!`);
-              return;
+            if (!rawRepo || typeof rawRepo !== 'object' || Array.isArray(rawRepo)) {
+              throw new Error('Unexpected API payload');
             }
+            processClientRepos(owner, input, [rawRepo]);
+            showToast(`Successfully loaded repository ${owner}/${repoName}!`);
+          } else if (res.status === 404) {
+            showToast(`Repository ${owner}/${repoName} not found (HTTP 404).`);
+          } else {
+            showToast(`GitHub API rate limit or error for ${owner}/${repoName} (HTTP ${res.status}).`);
           }
+          return;
         }
 
         const res = await fetchWithTimeout(`https://api.github.com/orgs/${encOwner}/repos?per_page=100&sort=updated`);
@@ -3810,9 +3939,10 @@ class DashboardGenerator:
             if (!Array.isArray(rawRepos)) throw new Error('Unexpected API payload');
             processClientRepos(owner, input, rawRepos.slice(0, 100));
             showToast(`Loaded ${Math.min(rawRepos.length, 100)} repos from user ${owner}!`);
+          } else if (userRes.status === 404) {
+            showToast(`GitHub account '${owner}' not found (HTTP 404).`);
           } else {
-            showToast('GitHub account not found. Loading synthetic preview.');
-            onPresetChange('synthetic');
+            showToast(`GitHub API rate limit or error (HTTP ${userRes.status}).`);
           }
         } else {
           showToast(`GitHub API rate limit or error (HTTP ${res.status}).`);
@@ -3825,36 +3955,61 @@ class DashboardGenerator:
       }
     }
 
-    function processClientRepos(owner, inputUrl, rawRepos) {
+    function processClientRepos(owner, inputUrl, rawRepos, isOfflineFixture = false) {
       const taxonomy = [
-        { id: "medical-healthcare", name: "Medical & Healthcare", description: "Clinical systems, electronic health records (EHR/EMR), patient care, FHIR, and telehealth.", color: "#0EA5E9", keywords: ["medical", "healthcare", "clinical", "patient", "health", "ehr", "emr", "fhir", "hl7", "dicom", "hospital", "telehealth", "hipaa", "diagnosis"] },
-        { id: "life-sciences-bio", name: "Life Sciences & Bioinformatics", description: "Genomics sequencing pipelines, DNA/RNA molecular biology, and clinical trials research.", color: "#14B8A6", keywords: ["genomics", "bioinformatics", "biology", "dna", "rna", "sequencing", "protein", "crispr", "pharma", "biotech", "molecular", "clinical-trials", "laboratory"] },
-        { id: "finance-billing", name: "Finance, Billing & Commerce", description: "Payment processing, subscription billing, invoices, accounting, and e-commerce checkout.", color: "#10B981", keywords: ["billing", "payment", "invoice", "subscription", "checkout", "finance", "banking", "accounting", "ecommerce", "ledger"] },
-        { id: "security-identity", name: "Security, Identity & Access", description: "Authentication, OAuth2/OIDC identity providers, token issuance, RBAC, and encryption.", color: "#EC4899", keywords: ["auth", "authentication", "oauth", "oauth2", "oidc", "identity", "security", "rbac", "jwt", "token", "encryption", "sso", "login"] },
-        { id: "data-ai-analytics", name: "Data Intelligence & AI/ML", description: "Machine learning models, inference engines, vector search, streaming pipelines, and analytics.", color: "#8B5CF6", keywords: ["ai", "ml", "analytics", "pipeline", "etl", "kafka", "flink", "warehouse", "embeddings", "rag", "llm", "model", "inference"] },
-        { id: "developer-tooling", name: "Developer Tooling & SDKs", description: "Client SDKs, CLI tools, API bindings, linters, code generators, and testing harnesses.", color: "#F59E0B", keywords: ["sdk", "cli", "client-library", "tooling", "generator", "plugin", "agent", "linter", "wrapper", "bindings"] },
-        { id: "infrastructure-devops", name: "Infrastructure & Cloud Operations", description: "Cloud infrastructure as code, Terraform, Kubernetes, Helm, Docker, and CI/CD.", color: "#EF4444", keywords: ["infra", "infrastructure", "terraform", "k8s", "kubernetes", "docker", "helm", "ci-cd", "cloud", "deploy"] },
-        { id: "core-platform", name: "Core Platform & Business Services", description: "Routing gateways, user profiles, tenancy, notification dispatchers, and domain services.", color: "#3B82F6", keywords: ["gateway", "proxy", "user-service", "tenancy", "notification", "dispatch", "engine", "router", "service"] },
-        { id: "frontend-applications", name: "User Applications & Web Portals", description: "Web portals, dashboards, customer interfaces, mobile apps, and interactive web apps.", color: "#06B6D4", keywords: ["portal", "app", "ui", "dashboard", "web", "frontend", "mobile", "console", "react", "vue"] },
-        { id: "utilities-libraries", name: "Utilities & Shared Libraries", description: "Shared common utilities, protocol buffer contracts, data schemas, and helper libraries.", color: "#64748B", keywords: ["utils", "utilities", "common", "shared", "core-lib", "proto", "contracts", "schemas", "helpers", "types"] },
-        { id: "documentation-specs", name: "Documentation & Specifications", description: "Architectural blueprints, technical guides, OpenAPI specs, and RFC standards.", color: "#475569", keywords: ["docs", "documentation", "spec", "specification", "rfc", "guide", "architecture", "standard", "wiki"] }
+        { id: "medical-healthcare", name: "Medical & Healthcare", description: "Clinical systems, electronic health records (EHR/EMR), patient care, FHIR, and telehealth.", color: "#0EA5E9", priority: 10, keywords: ["medical", "healthcare", "clinical", "patient", "health", "ehr", "emr", "fhir", "hl7", "dicom", "hospital", "telehealth", "hipaa", "diagnosis"] },
+        { id: "life-sciences-bio", name: "Life Sciences & Bioinformatics", description: "Genomics sequencing pipelines, DNA/RNA molecular biology, and clinical trials research.", color: "#14B8A6", priority: 10, keywords: ["genomics", "bioinformatics", "biology", "dna", "rna", "sequencing", "protein", "crispr", "pharma", "biotech", "molecular", "clinical-trials", "laboratory"] },
+        { id: "finance-billing", name: "Finance, Billing & Commerce", description: "Payment processing, subscription billing, invoices, accounting, and e-commerce checkout.", color: "#10B981", priority: 9, keywords: ["billing", "payment", "invoice", "subscription", "checkout", "finance", "banking", "accounting", "ecommerce", "ledger"] },
+        { id: "security-identity", name: "Security, Identity & Access", description: "Authentication, OAuth2/OIDC identity providers, token issuance, RBAC, and encryption.", color: "#EC4899", priority: 9, keywords: ["auth", "authentication", "oauth", "oauth2", "oidc", "identity", "security", "rbac", "jwt", "token", "encryption", "sso", "login"] },
+        { id: "data-ai-analytics", name: "Data Intelligence & AI/ML", description: "Machine learning models, inference engines, vector search, streaming pipelines, and analytics.", color: "#8B5CF6", priority: 8, keywords: ["ai", "ml", "analytics", "pipeline", "etl", "kafka", "flink", "warehouse", "embeddings", "rag", "llm", "model", "inference"] },
+        { id: "developer-tooling", name: "Developer Tooling & SDKs", description: "Client SDKs, CLI tools, API bindings, linters, code generators, and testing harnesses.", color: "#F59E0B", priority: 7, keywords: ["sdk", "cli", "client-library", "tooling", "generator", "plugin", "agent", "linter", "wrapper", "bindings"] },
+        { id: "infrastructure-devops", name: "Infrastructure & Cloud Operations", description: "Cloud infrastructure as code, Terraform, Kubernetes, Helm, Docker, and CI/CD.", color: "#EF4444", priority: 7, keywords: ["infra", "infrastructure", "terraform", "k8s", "kubernetes", "docker", "helm", "ci-cd", "cloud", "deploy"] },
+        { id: "core-platform", name: "Core Platform & Business Services", description: "Routing gateways, user profiles, tenancy, notification dispatchers, and domain services.", color: "#3B82F6", priority: 6, keywords: ["gateway", "proxy", "user-service", "tenancy", "notification", "dispatch", "engine", "router", "service"] },
+        { id: "frontend-applications", name: "User Applications & Web Portals", description: "Web portals, dashboards, customer interfaces, mobile apps, and interactive web apps.", color: "#06B6D4", priority: 6, keywords: ["portal", "app", "ui", "dashboard", "web", "frontend", "mobile", "console", "react", "vue"] },
+        { id: "utilities-libraries", name: "Utilities & Shared Libraries", description: "Shared common utilities, protocol buffer contracts, data schemas, and helper libraries.", color: "#64748B", priority: 5, keywords: ["utils", "utilities", "common", "shared", "core-lib", "proto", "contracts", "schemas", "helpers", "types"] },
+        { id: "documentation-specs", name: "Documentation & Specifications", description: "Architectural blueprints, technical guides, OpenAPI specs, and RFC standards.", color: "#475569", priority: 5, keywords: ["docs", "documentation", "spec", "specification", "rfc", "guide", "architecture", "standard", "wiki"] }
       ];
+      const generalCluster = {
+        id: "general-utilities",
+        name: "General & Utilities",
+        description: "General purpose repositories and multi-disciplinary tools.",
+        color: "#64748B",
+        keywords: []
+      };
 
-      const repos = rawRepos.map((r, i) => {
-        const topics = Array.isArray(r.topics) ? r.topics.slice(0, 100).map(t => String(t).slice(0, 128)) : [];
-        const name = String(r.name || '').slice(0, 256);
-        const rawDesc = String(r.description || "No description provided.").slice(0, 4096);
-        const desc = rawDesc.toLowerCase();
+      const validRawRepos = Array.isArray(rawRepos)
+        ? rawRepos.filter(r => r && typeof r === 'object' && !Array.isArray(r))
+        : [];
+
+      const repos = validRawRepos.map((r, i) => {
+        const topics = Array.isArray(r.topics)
+          ? r.topics
+              .slice(0, 100)
+              .filter(t => typeof t === 'string' || typeof t === 'number')
+              .map(t => String(t).toLowerCase().slice(0, 128))
+          : [];
+        const name = String(r.name || 'unnamed-repo').slice(0, 256);
+        const rawDesc = String(r.description || 'No description provided.').slice(0, 4096);
         const safeId = (typeof r.id === 'number' && Number.isFinite(r.id)) || (typeof r.id === 'string' && r.id.length <= 128)
           ? r.id
           : (i + 1);
-        const safeLang = String(r.language || "Other").slice(0, 128);
+        const safeLang = String(r.language || r.primary_language || 'Other').slice(0, 128);
 
-        let assignedCluster = taxonomy[taxonomy.length - 2];
+        const nameTopicTokens = tokenizeForCluster(`${name} ${topics.join(' ')}`);
+        const descTokens = tokenizeForCluster(rawDesc);
+
+        let bestCluster = generalCluster;
+        let bestScore = 0;
         for (const tax of taxonomy) {
-          if (tax.keywords.some(k => name.toLowerCase().includes(k) || topics.includes(k) || desc.includes(k))) {
-            assignedCluster = tax;
-            break;
+          let score = 0;
+          const prio = tax.priority || 5;
+          for (const kw of tax.keywords) {
+            if (nameTopicTokens.has(kw)) score += (6.0 + prio * 0.5);
+            if (descTokens.has(kw)) score += (2.0 + prio * 0.2);
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestCluster = tax;
           }
         }
 
@@ -3866,80 +4021,156 @@ class DashboardGenerator:
           description: rawDesc,
           primary_language: safeLang,
           topics: topics,
-          tech_stack: r.language ? [safeLang] : [],
-          stars: Math.max(0, Math.trunc(Number(r.stargazers_count) || 0)),
-          forks: Math.max(0, Math.trunc(Number(r.forks_count) || 0)),
-          open_issues: Math.max(0, Math.trunc(Number(r.open_issues_count) || 0)),
-          cluster_id: assignedCluster.id,
-          cluster_name: assignedCluster.name,
-          cluster_color: assignedCluster.color,
+          tech_stack: safeLang !== 'Other' ? [safeLang] : [],
+          stars: Math.max(0, Math.trunc(Number(r.stargazers_count ?? r.stars) || 0)),
+          forks: Math.max(0, Math.trunc(Number(r.forks_count ?? r.forks) || 0)),
+          open_issues: Math.max(0, Math.trunc(Number(r.open_issues_count ?? r.open_issues) || 0)),
+          cluster_id: bestCluster.id,
+          cluster_name: bestCluster.name,
+          cluster_color: bestCluster.color,
           dependencies: []
         };
       });
 
       const clusterMap = {};
-      taxonomy.forEach(t => {
-        clusterMap[t.id] = { ...t, repositories: [], total_stars: 0, top_languages: [] };
+      [...taxonomy, generalCluster].forEach(t => {
+        clusterMap[t.id] = {
+          id: t.id,
+          name: t.name,
+          description: t.description,
+          color: t.color,
+          repositories: [],
+          total_stars: 0,
+          top_languages: [],
+          tech_stack: [],
+          _langCounts: {},
+          _techCounts: {}
+        };
       });
 
       repos.forEach(r => {
-        clusterMap[r.cluster_id].repositories.push(r.id);
-        clusterMap[r.cluster_id].total_stars += r.stars;
+        const c = clusterMap[r.cluster_id];
+        c.repositories.push(r.id);
+        c.total_stars += r.stars;
+        c._langCounts[r.primary_language] = (c._langCounts[r.primary_language] || 0) + 1;
+        (r.tech_stack || []).forEach(tech => {
+          c._techCounts[tech] = (c._techCounts[tech] || 0) + 1;
+        });
       });
 
-      const activeClusters = Object.values(clusterMap).filter(c => c.repositories.length > 0);
-      activeClusters.forEach(c => { c.repo_count = c.repositories.length; });
+      const activeClusters = Object.values(clusterMap)
+        .filter(c => c.repositories.length > 0)
+        .map(c => {
+          const topLangs = Object.entries(c._langCounts)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 3)
+            .map(([lang]) => lang);
+          const topTech = Object.entries(c._techCounts)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 8)
+            .map(([tech]) => tech);
+          return {
+            id: c.id,
+            name: c.name,
+            description: c.description,
+            color: c.color,
+            repo_count: c.repositories.length,
+            repositories: c.repositories,
+            total_stars: c.total_stars,
+            top_languages: topLangs,
+            tech_stack: topTech
+          };
+        })
+        .sort((a, b) => b.repo_count - a.repo_count);
 
       const nodes = repos.map(r => ({
         ...r,
         in_degree: 0,
         out_degree: 0,
         total_degree: 0,
-        centrality_score: 0.1,
+        centrality_score: 0.0,
         is_hub: false,
         is_bridge: false
       }));
 
       const edges = [];
-      for (let i = 0; i < nodes.length; i++) {
-        for (let j = i + 1; j < nodes.length; j++) {
-          const langA = nodes[i].primary_language;
-          const langB = nodes[j].primary_language;
-          const isSameCluster = nodes[i].cluster_id === nodes[j].cluster_id;
-          const isSameLang = (langA === langB && langA !== 'Other');
+      const edgeSeen = new Set();
+      const connectedClusters = {};
+      nodes.forEach(n => { connectedClusters[String(n.id)] = new Set(); });
 
-          if (isSameLang || isSameCluster) {
+      const maxEdges = nodes.length > 1 ? nodes.length * 2 : 0;
+      const addClientEdge = (a, b, relType, label, weight) => {
+        if (edges.length >= maxEdges) return;
+        const k1 = `${a.id}|${b.id}`;
+        const k2 = `${b.id}|${a.id}`;
+        if (edgeSeen.has(k1) || edgeSeen.has(k2)) return;
+        edgeSeen.add(k1);
+        const isCross = a.cluster_id !== b.cluster_id;
+        edges.push({
+          source: a.id,
+          target: b.id,
+          type: relType,
+          label: label,
+          description: `${a.name} and ${b.name} connect via ${label.toLowerCase()}.`,
+          weight: weight,
+          is_cross_cluster: isCross,
+          source_cluster: a.cluster_id,
+          target_cluster: b.cluster_id
+        });
+        a.out_degree++;
+        b.in_degree++;
+        if (isCross) {
+          connectedClusters[String(a.id)].add(b.cluster_id);
+          connectedClusters[String(b.id)].add(a.cluster_id);
+        }
+      };
+
+      // Stride-based bounded graph construction prevents O(N^2) edge cliques
+      for (let step = 1; step < nodes.length && edges.length < maxEdges; step++) {
+        for (let i = 0; i + step < nodes.length && edges.length < maxEdges; i++) {
+          const a = nodes[i];
+          const b = nodes[i + step];
+          const isSameCluster = a.cluster_id === b.cluster_id && a.cluster_id !== 'general-utilities';
+          const isSameLang = a.primary_language === b.primary_language && a.primary_language !== 'Other';
+          if (isSameCluster || isSameLang) {
             const relType = isSameLang ? 'shares_tech' : 'cluster_peer';
-            const label = isSameLang ? `Shared ${langA}` : 'Domain Peer';
-            edges.push({
-              source: nodes[i].id,
-              target: nodes[j].id,
-              type: relType,
-              label: label,
-              description: `${nodes[i].name} and ${nodes[j].name} connect via ${label.toLowerCase()}.`,
-              weight: 1.0,
-              is_cross_cluster: nodes[i].cluster_id !== nodes[j].cluster_id,
-              source_cluster: nodes[i].cluster_id,
-              target_cluster: nodes[j].cluster_id
-            });
-            nodes[i].total_degree++;
-            nodes[j].total_degree++;
+            const label = isSameLang ? `Shared ${a.primary_language}` : 'Domain Peer';
+            addClientEdge(a, b, relType, label, isSameCluster ? 1.0 : 0.8);
           }
         }
       }
 
+      const totalRepos = nodes.length;
+      nodes.forEach(n => {
+        n.total_degree = n.in_degree + n.out_degree;
+        n.centrality_score = totalRepos > 1 ? Number((n.total_degree / (totalRepos - 1)).toFixed(3)) : 0.0;
+        n.is_hub = (n.total_degree >= 4) || (n.centrality_score >= 0.35 && n.total_degree >= 2);
+        n.is_bridge = connectedClusters[String(n.id)].size >= 2;
+      });
+
+      const connectivityMatrix = {};
+      activeClusters.forEach(c1 => {
+        connectivityMatrix[c1.id] = {};
+        activeClusters.forEach(c2 => { connectivityMatrix[c1.id][c2.id] = 0; });
+      });
+      edges.forEach(e => {
+        if (connectivityMatrix[e.source_cluster] && connectivityMatrix[e.source_cluster][e.target_cluster] !== undefined) {
+          connectivityMatrix[e.source_cluster][e.target_cluster]++;
+        }
+      });
+
       KB_DATA = {
-        metadata: { owner: owner, input_url: inputUrl, is_offline_fixture: false },
+        metadata: { owner: owner, input_url: inputUrl, is_offline_fixture: Boolean(isOfflineFixture) },
         clusters: activeClusters,
         repositories: repos,
         graph: {
           nodes: nodes,
           links: edges,
-          hub_repositories: nodes.filter(n => n.total_degree >= 3).map(n => n.name),
-          bridge_repositories: [],
+          hub_repositories: nodes.filter(n => n.is_hub).map(n => n.name),
+          bridge_repositories: nodes.filter(n => n.is_bridge).map(n => n.name),
           cross_cluster_count: edges.filter(e => e.is_cross_cluster).length,
           intra_cluster_count: edges.filter(e => !e.is_cross_cluster).length,
-          connectivity_matrix: {}
+          connectivity_matrix: connectivityMatrix
         }
       };
 
@@ -3951,8 +4182,24 @@ class DashboardGenerator:
     function onPresetChange(val) {
       if (val === 'current') {
         KB_DATA = JSON.parse(JSON.stringify(INITIAL_KB_DATA));
+        const initUrl = (KB_DATA.metadata && KB_DATA.metadata.input_url) || '';
+        const targetDisplay = document.getElementById('active-target-display');
+        if (targetDisplay) {
+          targetDisplay.textContent = initUrl ? ('Target: ' + initUrl) : 'Target: None (Enter a GitHub URL above to scan)';
+        }
       } else if (val === 'synthetic') {
-        KB_DATA = JSON.parse(JSON.stringify(INITIAL_KB_DATA));
+        if (
+          INITIAL_KB_DATA.metadata &&
+          INITIAL_KB_DATA.metadata.is_offline_fixture &&
+          INITIAL_KB_DATA.metadata.owner === 'sample-platform'
+        ) {
+          KB_DATA = JSON.parse(JSON.stringify(INITIAL_KB_DATA));
+          const targetDisplay = document.getElementById('active-target-display');
+          if (targetDisplay) targetDisplay.textContent = 'Target: ' + (KB_DATA.metadata.input_url || 'https://github.com/sample-platform');
+        } else {
+          processClientRepos('sample-platform', 'https://github.com/sample-platform', SYNTHETIC_DEMO_REPOS, true);
+          return;
+        }
       } else if (val === 'pallets') {
         const input = document.getElementById('scan-target-input');
         if (input) input.value = 'https://github.com/pallets';

@@ -61,11 +61,21 @@ class KnowledgeBaseGenerator:
         metadata: Dict[str, Any],
         clusters_data: Dict[str, Any],
         graph_data: Dict[str, Any],
+        generate_json: bool = True,
+        generate_markdown: bool = True,
     ) -> Dict[str, str]:
         """
-        Generate knowledge_base.json, knowledge_graph.json, and KNOWLEDGE_BASE.md.
-        Returns a dictionary of generated file paths.
+        Generate knowledge_base.json, knowledge_graph.json, and/or KNOWLEDGE_BASE.md.
+        Returns a dictionary of generated file paths (empty string for disabled outputs).
         """
+        result = {
+            "knowledge_base_json": "",
+            "knowledge_graph_json": "",
+            "knowledge_base_md": "",
+        }
+        if not generate_json and not generate_markdown:
+            return result
+
         safe_output_dir = validate_path_safe(self.output_dir, for_write=True)
         os.makedirs(safe_output_dir, exist_ok=True)
 
@@ -93,38 +103,36 @@ class KnowledgeBaseGenerator:
             },
         }
 
-        # 1. Write knowledge_base.json
-        kb_json_path = os.path.join(safe_output_dir, "knowledge_base.json")
-        write_text_safe(kb_json_path, json.dumps(kb_dict, indent=2))
+        if generate_json:
+            kb_json_path = os.path.join(safe_output_dir, "knowledge_base.json")
+            write_text_safe(kb_json_path, json.dumps(kb_dict, indent=2))
+            result["knowledge_base_json"] = kb_json_path
 
-        # 2. Write knowledge_graph.json
-        graph_json_path = os.path.join(safe_output_dir, "knowledge_graph.json")
-        write_text_safe(
-            graph_json_path,
-            json.dumps(
-                {
-                    "nodes": graph_data.get("nodes", []),
-                    "links": graph_data.get("edges", []),
-                    "metrics": {
-                        "total_nodes": graph_data.get("total_nodes", 0),
-                        "total_edges": graph_data.get("total_edges", 0),
-                        "cross_cluster_edges": graph_data.get("cross_cluster_edges_count", 0),
+            graph_json_path = os.path.join(safe_output_dir, "knowledge_graph.json")
+            write_text_safe(
+                graph_json_path,
+                json.dumps(
+                    {
+                        "nodes": graph_data.get("nodes", []),
+                        "links": graph_data.get("edges", []),
+                        "metrics": {
+                            "total_nodes": graph_data.get("total_nodes", 0),
+                            "total_edges": graph_data.get("total_edges", 0),
+                            "cross_cluster_edges": graph_data.get("cross_cluster_edges_count", 0),
+                        },
                     },
-                },
-                indent=2,
-            ),
-        )
+                    indent=2,
+                ),
+            )
+            result["knowledge_graph_json"] = graph_json_path
 
-        # 3. Write KNOWLEDGE_BASE.md
-        kb_md_path = os.path.join(safe_output_dir, "KNOWLEDGE_BASE.md")
-        md_content = self._build_markdown_report(kb_dict)
-        write_text_safe(kb_md_path, md_content)
+        if generate_markdown:
+            kb_md_path = os.path.join(safe_output_dir, "KNOWLEDGE_BASE.md")
+            md_content = self._build_markdown_report(kb_dict)
+            write_text_safe(kb_md_path, md_content)
+            result["knowledge_base_md"] = kb_md_path
 
-        return {
-            "knowledge_base_json": kb_json_path,
-            "knowledge_graph_json": graph_json_path,
-            "knowledge_base_md": kb_md_path,
-        }
+        return result
 
     def _build_markdown_report(self, kb: Dict[str, Any]) -> str:
         """
@@ -197,8 +205,17 @@ class KnowledgeBaseGenerator:
                 [self._sanitize_md_text(lang) for lang in cluster.get("top_languages", [])]
             ) or "None specified"
             lines.append(f"- Primary Languages: {top_langs}")
+            cluster_tech = cluster.get("tech_stack") or []
+            if not cluster_tech:
+                derived_tech: List[str] = []
+                for repo_id in cluster.get("repositories", []):
+                    repo = repo_lookup.get(repo_id) or {}
+                    for tech in repo.get("tech_stack", []):
+                        if isinstance(tech, str) and tech.strip() and tech not in derived_tech:
+                            derived_tech.append(tech)
+                cluster_tech = derived_tech[:8]
             tech_stack = ", ".join(
-                [self._sanitize_md_text(tech) for tech in cluster.get("tech_stack", [])]
+                [self._sanitize_md_text(tech) for tech in cluster_tech]
             ) or "None"
             lines.append(f"- Key Technologies: {tech_stack}")
             lines.append("")

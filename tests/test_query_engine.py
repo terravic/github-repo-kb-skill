@@ -1,11 +1,17 @@
 import os
+import sys
 import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
 from scripts.query_engine import RepositoryQueryEngine
 
 
 class TestRepositoryQueryEngine(unittest.TestCase):
     def setUp(self):
-        fixture_path = os.path.join("examples", "synthetic_sample_org.json")
+        fixture_path = os.path.join(REPO_ROOT, "examples", "synthetic_sample_org.json")
         self.engine = RepositoryQueryEngine(kb_path=fixture_path)
 
     def test_medical_query(self):
@@ -50,6 +56,29 @@ class TestRepositoryQueryEngine(unittest.TestCase):
         res = self.engine.query("")
         self.assertFalse(res["matched"])
         self.assertIn("Query string is empty", res["message"])
+
+    def test_cpp_tokenization_and_word_boundary_matching(self):
+        res_cpp = self.engine.query("C++ bioinformatics")
+        self.assertTrue(res_cpp["matched"])
+        self.assertEqual(res_cpp["best_match"]["name"], "sample-genomics-pipeline")
+
+        isolated_engine = RepositoryQueryEngine(knowledge_base={
+            "clusters": [{"id": "c1", "name": None}, {"id": "c2"}],
+            "repositories": [
+                {
+                    "id": 1,
+                    "name": "main-container",
+                    "description": "Maintains plain container storage",
+                    "primary_language": "Go",
+                    "topics": [],
+                    "tech_stack": ["Go"],
+                    "cluster_name": "Storage",
+                }
+            ],
+        })
+        res_ai = isolated_engine.query("ai")
+        self.assertFalse(res_ai["matched"])
+        self.assertEqual(res_ai["available_domains"], [])
 
 
 if __name__ == "__main__":

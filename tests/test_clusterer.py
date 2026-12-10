@@ -1,4 +1,11 @@
+import os
+import sys
 import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
 from scripts.clusterer import RepositoryClusterer
 
 
@@ -94,6 +101,72 @@ class TestRepositoryClusterer(unittest.TestCase):
         result = self.clusterer.cluster_repositories(repos)
         self.assertEqual(result["cluster_count"], 2)
         self.assertEqual(len(result["repositories"]), 2)
+
+    def test_hyphenated_and_underscored_repo_names_tokenize_subwords(self):
+        med = self.clusterer.classify_repository({
+            "id": 10,
+            "name": "patient-health-records",
+            "description": "",
+            "primary_language": "Other",
+            "topics": [],
+        })
+        self.assertEqual(med["id"], "medical-healthcare")
+
+        fin = self.clusterer.classify_repository({
+            "id": 11,
+            "name": "billing-service",
+            "description": "",
+            "primary_language": "Other",
+            "topics": [],
+        })
+        self.assertEqual(fin["id"], "finance-billing")
+
+        sec = self.clusterer.classify_repository({
+            "id": 12,
+            "name": "oauth_token_manager",
+            "description": "",
+            "primary_language": "Other",
+            "topics": [],
+        })
+        self.assertEqual(sec["id"], "security-identity")
+
+    def test_custom_rule_preserves_overrides_for_builtin_cluster_id(self):
+        custom_clusterer = RepositoryClusterer(custom_rules=[
+            {
+                "pattern": "^clinical-.*",
+                "cluster_id": "medical-healthcare",
+                "name": "Custom Clinical Suite",
+                "description": "Custom clinical override description.",
+                "color": "#112233",
+            }
+        ])
+        cluster = custom_clusterer.classify_repository({
+            "id": 20,
+            "name": "clinical-app",
+            "description": "",
+            "primary_language": "Go",
+            "topics": [],
+        })
+        self.assertEqual(cluster["id"], "medical-healthcare")
+        self.assertEqual(cluster["name"], "Custom Clinical Suite")
+        self.assertEqual(cluster["description"], "Custom clinical override description.")
+        self.assertEqual(cluster["color"], "#112233")
+
+    def test_cluster_repositories_populates_cluster_tech_stack(self):
+        repos = [
+            {
+                "id": 1,
+                "name": "patient-records",
+                "description": "FHIR records",
+                "primary_language": "Go",
+                "topics": ["medical", "fhir"],
+                "tech_stack": ["Go", "PostgreSQL", "FHIR"],
+                "stars": 10,
+            }
+        ]
+        result = self.clusterer.cluster_repositories(repos)
+        self.assertEqual(result["cluster_count"], 1)
+        self.assertEqual(set(result["clusters"][0]["tech_stack"]), {"Go", "PostgreSQL", "FHIR"})
 
 
 if __name__ == "__main__":

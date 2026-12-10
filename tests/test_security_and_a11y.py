@@ -15,6 +15,10 @@ import time
 import unittest
 from unittest import mock
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
 from scripts.cli import _peek_config_secret, load_config, query_knowledge_base, run_pipeline
 from scripts.clusterer import RepositoryClusterer
 from scripts.dashboard_generator import DashboardGenerator
@@ -33,6 +37,19 @@ from scripts.security_utils import (
     strip_control_chars,
     validate_config_schema,
     validate_path_safe,
+    validate_safe_regex,
+    write_text_safe,
+)
+
+FIXTURE_PATH = os.path.join(REPO_ROOT, "examples", "synthetic_sample_org.json")
+_ISOLATED_ENV_VARS = (
+    "GITHUB_TOKEN",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
 )
 
 
@@ -60,6 +77,11 @@ def _extract_css_vars(css_block: str) -> dict:
 
 class TestSecurityAndAccessibility(unittest.TestCase):
     def setUp(self):
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        for key in _ISOLATED_ENV_VARS:
+            os.environ.pop(key, None)
         self.temp_dir = tempfile.mkdtemp()
 
     def tearDown(self):
@@ -326,8 +348,11 @@ class TestSecurityAndAccessibility(unittest.TestCase):
 
         out_sub = os.path.join(self.temp_dir, "out")
         os.makedirs(out_sub, exist_ok=True)
-        os.symlink(victim, os.path.join(out_sub, "dashboard.html"))
-        os.symlink(victim, os.path.join(out_sub, "KNOWLEDGE_BASE.md"))
+        try:
+            os.symlink(victim, os.path.join(out_sub, "dashboard.html"))
+            os.symlink(victim, os.path.join(out_sub, "KNOWLEDGE_BASE.md"))
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Symlink creation not permitted in this environment: {exc}")
 
         dash_gen = DashboardGenerator(output_dir=out_sub)
         with self.assertRaises(ValueError):
@@ -421,12 +446,11 @@ class TestSecurityAndAccessibility(unittest.TestCase):
         self.assertNotIn("\x1b", strip_control_chars("\x1b[31mRed\x1b[0m\x1b]0;title\x07"))
 
     def test_cli_warns_on_cli_token_and_redacts_secrets(self):
-        fixture_path = os.path.join("examples", "synthetic_sample_org.json")
         fake_token = "ghp_" + ("Z" * 36)
         stderr_buf = io.StringIO()
         stdout_buf = io.StringIO()
         with contextlib.redirect_stderr(stderr_buf), contextlib.redirect_stdout(stdout_buf):
-            run_pipeline(fixture_path=fixture_path, output_dir=self.temp_dir, token=fake_token)
+            run_pipeline(fixture_path=FIXTURE_PATH, output_dir=self.temp_dir, token=fake_token)
 
         self.assertIn("[Security Warning]", stderr_buf.getvalue())
         self.assertNotIn(fake_token, stderr_buf.getvalue())
@@ -704,10 +728,9 @@ class TestSecurityAndAccessibility(unittest.TestCase):
         self.assertIn("[REDACTED]", scrubbed)
 
     def test_user_data_export_and_erasure_workflows(self):
-        fixture_path = os.path.join("examples", "synthetic_sample_org.json")
         stdout_buf = io.StringIO()
         with contextlib.redirect_stdout(stdout_buf):
-            run_pipeline(fixture_path=fixture_path, output_dir=self.temp_dir)
+            run_pipeline(fixture_path=FIXTURE_PATH, output_dir=self.temp_dir)
 
         # 1. Portability export in JSON and CSV formats
         json_exp = export_user_data("sample-platform", output_dir=self.temp_dir, fmt="json")
@@ -758,22 +781,298 @@ class TestSecurityAndAccessibility(unittest.TestCase):
         with contextlib.redirect_stdout(stdout_buf):
             run_pipeline(fixture_path=mixed_fixture, output_dir=multi_dir)
 
+        # Simulate a browser-downloaded export file containing erased user's records
+        export_remnant = os.path.join(multi_dir, "knowledge_base_export.json")
+        with open(export_remnant, "w", encoding="utf-8") as ef:
+            json.dump({"owner": "umbrella-org", "repositories": [{"full_name": "alice-handle/alice-repo"}]}, ef)
+
         partial_res = deleteUserData("alice-handle", output_dir=multi_dir)
         self.assertTrue(partial_res["purged"])
         self.assertEqual(partial_res["deleted_repositories"], 1)
+        self.assertFalse(os.path.exists(export_remnant))
+        self.assertIn(export_remnant, partial_res["removed_files"])
         for fname in ("knowledge_base.json", "KNOWLEDGE_BASE.md", "dashboard.html"):
             with open(os.path.join(multi_dir, fname), "r", encoding="utf-8") as fh:
                 self.assertNotIn("alice-handle", fh.read())
 
     # ------------------------------------------------------------------
-    # 10. CI Security Gate Integration Check
+    # 10. Regression Tests for Fail-Closed CLI, Schema, ReDoS, CSV & Portability
+    # ------------------------------------------------------------------
+    def _run_cli(self, *cli_args: str, cwd: str = None) -> subprocess.CompletedProcess:
+        cli_script = os.path.join(REPO_ROOT, "scripts", "cli.py")
+        clean_env = {k: v for k, v in os.environ.items() if k not in _ISOLATED_ENV_VARS}
+        return subprocess.run(
+            [sys.executable, cli_script, *cli_args],
+            cwd=cwd or REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_cli_fails_closed_on_invalid_url_missing_config_missing_kb_and_empty_flags(self):
+        out_ssrf = os.path.join(self.temp_dir, "ssrf_out")
+        proc_ssrf = self._run_cli("--url", "http://169.254.169.254/latest/meta-data", "--output-dir", out_ssrf)
+        self.assertNotEqual(proc_ssrf.returncode, 0)
+        self.assertFalse(os.path.exists(out_ssrf))
+
+        missing_cfg = os.path.join(self.temp_dir, "does_not_exist.json")
+        with self.assertRaises(FileNotFoundError):
+            load_config(missing_cfg)
+        proc_cfg = self._run_cli("--config", missing_cfg, "--output-dir", os.path.join(self.temp_dir, "cfg_out"))
+        self.assertNotEqual(proc_cfg.returncode, 0)
+
+        missing_kb = os.path.join(self.temp_dir, "missing_kb.json")
+        with self.assertRaises(FileNotFoundError):
+            query_knowledge_base("auth", kb_path=missing_kb)
+        proc_kb = self._run_cli("--query", "auth", "--kb", missing_kb)
+        self.assertNotEqual(proc_kb.returncode, 0)
+
+        for flag in ("--erase-user", "--export-user", "--query"):
+            with self.subTest(flag=flag):
+                out_empty = os.path.join(self.temp_dir, f"empty_{flag.strip('-')}")
+                proc = self._run_cli(flag, "", "--output-dir", out_empty)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse(os.path.exists(out_empty))
+
+        # --query with --fixture and --output-dir queries the fresh fixture output, not stale default output/
+        custom_fix = os.path.join(self.temp_dir, "custom_fix.json")
+        with open(custom_fix, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "metadata": {"owner": "fresh-org", "input_url": "https://github.com/fresh-org"},
+                    "repositories": [
+                        {
+                            "id": 901,
+                            "name": "quantum-flux-capacitor",
+                            "description": "Quantum flux capacitor simulation library",
+                            "primary_language": "Rust",
+                            "topics": ["quantum", "flux"],
+                        }
+                    ],
+                },
+                f,
+            )
+        query_out = os.path.join(self.temp_dir, "query_out")
+        proc_q = self._run_cli("--query", "quantum flux capacitor", "--fixture", custom_fix, "--output-dir", query_out)
+        self.assertEqual(proc_q.returncode, 0, proc_q.stderr)
+        self.assertIn("quantum-flux-capacitor", proc_q.stdout)
+
+        # --query with --output-dir pointing to an empty directory fails closed instead of reading default output/
+        empty_q_dir = os.path.join(self.temp_dir, "empty_q_dir")
+        os.makedirs(empty_q_dir, exist_ok=True)
+        proc_empty_dir = self._run_cli("--query", "auth", "--output-dir", empty_q_dir)
+        self.assertNotEqual(proc_empty_dir.returncode, 0)
+
+    def test_cli_wires_config_output_and_scan_options_and_validates_max_repos(self):
+        # 1. output.generate_* = false writes zero files
+        no_out_dir = os.path.join(self.temp_dir, "no_out")
+        cfg_no_out = os.path.join(self.temp_dir, "cfg_no_out.json")
+        with open(cfg_no_out, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "output": {
+                        "output_dir": "no_out",
+                        "generate_dashboard": False,
+                        "generate_markdown": False,
+                        "generate_json": False,
+                    }
+                },
+                f,
+            )
+        stdout_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf):
+            res = run_pipeline(config_path=cfg_no_out, fixture_path=FIXTURE_PATH)
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["dashboard_path"], "")
+        self.assertEqual(res["knowledge_base_json"], "")
+        self.assertFalse(os.path.exists(no_out_dir))
+
+        # 2. scan_options.max_repos and scan_options.include_archived are honored when omitted from CLI
+        mixed_fix = os.path.join(self.temp_dir, "archived_fix.json")
+        with open(mixed_fix, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "metadata": {"owner": "filter-org", "input_url": "https://github.com/filter-org"},
+                    "repositories": [
+                        {"id": 1, "name": "archived-repo", "archived": True, "primary_language": "Go"},
+                        {"id": 2, "name": "active-one", "archived": False, "primary_language": "Go"},
+                        {"id": 3, "name": "active-two", "archived": False, "primary_language": "Go"},
+                        {"id": 4, "name": "active-three", "archived": False, "primary_language": "Go"},
+                    ],
+                },
+                f,
+            )
+        cfg_opts = os.path.join(self.temp_dir, "cfg_opts.json")
+        with open(cfg_opts, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "scan_options": {
+                        "max_repos": 2,
+                        "include_archived": False,
+                    },
+                    "output": {"output_dir": "filtered_out"},
+                },
+                f,
+            )
+        with contextlib.redirect_stdout(stdout_buf):
+            filtered_res = run_pipeline(config_path=cfg_opts, fixture_path=mixed_fix)
+        self.assertEqual(filtered_res["total_repositories"], 2)
+        with open(filtered_res["knowledge_base_json"], "r", encoding="utf-8") as kf:
+            names = [r["name"] for r in json.load(kf)["repositories"]]
+        self.assertEqual(names, ["active-one", "active-two"])
+
+        # 3. --max-repos 0 and -5 fail closed
+        for bad_max in (0, -5, 1001):
+            with self.subTest(bad_max=bad_max):
+                with self.assertRaises(ValueError):
+                    run_pipeline(fixture_path=FIXTURE_PATH, output_dir=self.temp_dir, max_repos=bad_max)
+        proc_zero = self._run_cli("--fixture", FIXTURE_PATH, "--output-dir", self.temp_dir, "--max-repos", "0")
+        self.assertNotEqual(proc_zero.returncode, 0)
+        proc_neg = self._run_cli("--fixture", FIXTURE_PATH, "--output-dir", self.temp_dir, "--max-repos", "-5")
+        self.assertNotEqual(proc_neg.returncode, 0)
+
+    def test_config_schema_nested_types_and_ast_redos_validation(self):
+        bad_configs = [
+            {"scan_options": {"include_forks": "false"}},
+            {"scan_options": {"include_archived": "true"}},
+            {"scan_options": {"max_repos": True}},
+            {"scan_options": {"max_repos": 0}},
+            {"scan_options": {"offline_fixture": 123}},
+            {"output": {"output_dir": 123}},
+            {"output": {"output_dir": "   "}},
+            {"output": {"generate_dashboard": "no"}},
+            {"output": {"generate_markdown": 1}},
+            {"output": {"generate_json": None}},
+            {"clustering_rules": [{"pattern": 123, "cluster_id": "ok"}]},
+            {"clustering_rules": [{"pattern": "ok", "cluster_id": 456}]},
+            {"clustering_rules": [{"pattern": "ok", "cluster_id": "id", "name": ["bad"]}]},
+        ]
+        for cfg in bad_configs:
+            with self.subTest(cfg=cfg):
+                with self.assertRaises(ValueError):
+                    validate_config_schema(cfg)
+
+        # ReDoS bypasses rejected
+        for evil_re in (
+            "((a)+)+$",
+            "(a|aa)+$",
+            "(a?)+$",
+            "(?:a|ab)+$",
+            ".*.*$",
+            r"(a)\1+$",
+            "(?=a+)a+$",
+            "a{1,500}$",
+        ):
+            with self.subTest(evil_re=evil_re):
+                self.assertIsNone(validate_safe_regex(evil_re))
+
+        # All shipped scanner_config.json patterns remain accepted
+        with open(os.path.join(REPO_ROOT, "scanner_config.json"), "r", encoding="utf-8") as f:
+            shipped_cfg = validate_config_schema(json.load(f))
+        for rule in shipped_cfg.get("clustering_rules", []):
+            self.assertIsNotNone(validate_safe_regex(rule["pattern"]), f"Rejected valid pattern: {rule['pattern']}")
+
+    def test_csv_formula_injection_and_missing_kb_export_schema(self):
+        # Missing KB returns consistent JSON object schema (not "[]")
+        empty_dir = os.path.join(self.temp_dir, "no_kb")
+        os.makedirs(empty_dir, exist_ok=True)
+        missing_exp = export_user_data("ghost", output_dir=empty_dir, fmt="json")
+        parsed_missing = json.loads(missing_exp["serialized"])
+        self.assertIsInstance(parsed_missing, dict)
+        self.assertEqual(parsed_missing["user_id"], "ghost")
+        self.assertEqual(parsed_missing["record_count"], 0)
+        self.assertEqual(parsed_missing["records"], [])
+
+        # CSV export neutralizes spreadsheet formula payloads
+        csv_dir = os.path.join(self.temp_dir, "csv_inj")
+        os.makedirs(csv_dir, exist_ok=True)
+        with open(os.path.join(csv_dir, "knowledge_base.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "metadata": {"owner": "evil-org"},
+                    "repositories": [
+                        {
+                            "id": 1,
+                            "name": "=CMD|' /C calc'!A0",
+                            "full_name": "evil-org/payload",
+                            "html_url": "https://github.com/evil-org/payload",
+                            "primary_language": "+1+1",
+                            "cluster_id": "-2+3",
+                            "cluster_name": "@SUM(A1)",
+                            "stars": 1,
+                            "forks": 0,
+                            "open_issues": 0,
+                            "license": " =HYPERLINK(\"http://evil\")",
+                            "topics": ["\t=1+1"],
+                            "description": "=HYPERLINK(\"http://evil.example\")",
+                        }
+                    ],
+                },
+                f,
+            )
+        csv_exp = export_user_data("evil-org", output_dir=csv_dir, fmt="csv")
+        import csv as _csv
+        rows = list(_csv.DictReader(io.StringIO(csv_exp["serialized"])))
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        for field in ("name", "primary_language", "cluster_id", "cluster_name", "license", "topics", "description"):
+            self.assertTrue(
+                row[field].startswith("'"),
+                f"Expected formula cell '{field}' to be prefixed with single quote, got: {row[field]!r}",
+            )
+
+    def test_sanitize_http_url_bom_json_write_text_lf_and_windows_portability(self):
+        # sanitize_http_url rejects empty host and userinfo
+        self.assertEqual(sanitize_http_url("https://:80/foo"), "#")
+        self.assertEqual(sanitize_http_url("https://user:pass@github.com/org"), "#")
+
+        # load_json_limited reads UTF-8 BOM cleanly
+        bom_file = os.path.join(self.temp_dir, "bom.json")
+        with open(bom_file, "wb") as f:
+            f.write(b"\xef\xbb\xbf" + json.dumps({"ok": True}).encode("utf-8"))
+        self.assertEqual(load_json_limited(bom_file), {"ok": True})
+
+        # write_text_safe preserves LF and does not double-close fd on write error
+        lf_file = os.path.join(self.temp_dir, "lf.txt")
+        write_text_safe(lf_file, "line1\nline2\n")
+        with open(lf_file, "rb") as f:
+            self.assertEqual(f.read(), b"line1\nline2\n")
+
+        err_file = os.path.join(self.temp_dir, "err.txt")
+        fake_handle = mock.MagicMock()
+        fake_handle.__enter__.return_value = fake_handle
+        fake_handle.write.side_effect = OSError("disk full")
+        with mock.patch("os.open", return_value=999), mock.patch("os.fdopen", return_value=fake_handle), mock.patch("os.close") as m_close:
+            with self.assertRaises(OSError):
+                write_text_safe(err_file, "data")
+            m_close.assert_not_called()
+
+        # Windows protected dirs enforced when os.name == 'nt'
+        win_root = os.path.join(self.temp_dir, "FakeWindows")
+        os.makedirs(win_root, exist_ok=True)
+        with mock.patch("scripts.security_utils.os.name", "nt"), mock.patch.dict(
+            os.environ, {"SystemRoot": win_root}, clear=False
+        ):
+            with self.assertRaises(ValueError):
+                validate_path_safe(os.path.join(win_root, "System32"), for_write=True)
+
+        # .gitattributes pins vendored assets against CRLF corruption
+        gitattrs_path = os.path.join(REPO_ROOT, ".gitattributes")
+        self.assertTrue(os.path.isfile(gitattrs_path))
+        with open(gitattrs_path, "r", encoding="utf-8") as f:
+            gitattrs = f.read()
+        self.assertIn("scripts/vendor/d3.v7.min.js", gitattrs)
+        self.assertIn("scripts/vendor/D3_LICENSE", gitattrs)
+
+    # ------------------------------------------------------------------
+    # 11. CI Security Gate Integration Check
     # ------------------------------------------------------------------
     def test_ci_security_check_passes(self):
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        script = os.path.join(repo_root, "scripts", "ci_security_check.py")
+        script = os.path.join(REPO_ROOT, "scripts", "ci_security_check.py")
         proc = subprocess.run(
             [sys.executable, script],
-            cwd=repo_root,
+            cwd=REPO_ROOT,
             capture_output=True,
             text=True,
             check=False,
