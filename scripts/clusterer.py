@@ -6,11 +6,15 @@ subject matter, topics, keywords, and custom configuration rules rather than
 merely technical frameworks or programming languages.
 """
 
+from collections import Counter
 import re
 import sys
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from scripts.security_utils import sanitize_hex_color, validate_safe_regex
+
+_TOKEN_RE = re.compile(r"\b[a-z0-9_\-]+\b")
+_SPLIT_RE = re.compile(r"[-_]+")
 
 
 THEMATIC_TAXONOMY = [
@@ -166,6 +170,16 @@ class RepositoryClusterer:
         self.taxonomy = [dict(c) for c in THEMATIC_TAXONOMY]
         self.custom_rules = custom_rules or []
         self.taxonomy_by_id = {c["id"]: c for c in self.taxonomy}
+        self._scored_taxonomy: List[Tuple[Dict[str, Any], FrozenSet[str], FrozenSet[str], float, float]] = [
+            (
+                cluster,
+                frozenset(cluster["keywords"]),
+                frozenset(cluster.get("languages", ())),
+                6.0 + cluster.get("priority", 5) * 0.5,
+                2.0 + cluster.get("priority", 5) * 0.2,
+            )
+            for cluster in self.taxonomy
+        ]
         self._compiled_custom_rules: List[Tuple[re.Pattern, Dict[str, Any]]] = []
 
         for rule in self.custom_rules:
@@ -188,12 +202,35 @@ class RepositoryClusterer:
     @staticmethod
     def _tokenize(text: str) -> Set[str]:
         """Extract both compound tokens and hyphen/underscore-delimited sub-tokens."""
-        raw_tokens = re.findall(r"\b[a-z0-9_\-]+\b", text)
-        tokens = set(raw_tokens)
-        for tok in raw_tokens:
+        tokens = set(_TOKEN_RE.findall(text))
+        for tok in list(tokens):
             if "-" in tok or "_" in tok:
-                tokens.update(part for part in re.split(r"[-_]+", tok) if part)
+                tokens.update(part for part in _SPLIT_RE.split(tok) if part)
         return tokens
+
+    def _build_custom_cluster(self, rule: Dict[str, Any]) -> Dict[str, Any]:
+        cluster_id = rule.get("cluster_id", "")
+        custom_name = rule.get("name")
+        custom_desc = rule.get("description")
+        clean_name = custom_name.strip() if isinstance(custom_name, str) and custom_name.strip() else None
+        clean_desc = custom_desc.strip() if isinstance(custom_desc, str) and custom_desc.strip() else None
+
+        if cluster_id in self.taxonomy_by_id:
+            base = dict(self.taxonomy_by_id[cluster_id])
+            if clean_name:
+                base["name"] = clean_name
+            if clean_desc:
+                base["description"] = clean_desc
+            if "color" in rule:
+                base["color"] = sanitize_hex_color(rule.get("color"), default=base["color"])
+            return base
+
+        return {
+            "id": cluster_id,
+            "name": clean_name or cluster_id.replace("-", " ").title(),
+            "description": clean_desc or "Custom configured thematic domain.",
+            "color": sanitize_hex_color(rule.get("color"), default="#6366F1"),
+        }
 
     def classify_repository(self, repo: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -201,63 +238,44 @@ class RepositoryClusterer:
         Returns cluster metadata dictionary.
         """
         name = repo.get("name", "").lower()
+
+        # Custom user rules from config take highest precedence over keyword scoring
+        for compiled_pattern, rule in self._compiled_custom_rules:
+            if compiled_pattern.search(name):
+                return self._build_custom_cluster(rule)
+
         description = (repo.get("description") or "").lower()
         readme = (repo.get("readme_summary") or "").lower()
         topics = [t.lower() for t in repo.get("topics", [])]
         lang = repo.get("primary_language", "")
 
-        # 1. Custom User Rules from Config (Highest Precedence)
-        for compiled_pattern, rule in self._compiled_custom_rules:
-            cluster_id = rule.get("cluster_id", "")
-            if compiled_pattern.search(name):
-                if cluster_id in self.taxonomy_by_id:
-                    base = dict(self.taxonomy_by_id[cluster_id])
-                    if isinstance(rule.get("name"), str) and rule["name"].strip():
-                        base["name"] = rule["name"].strip()
-                    if isinstance(rule.get("description"), str) and rule["description"].strip():
-                        base["description"] = rule["description"].strip()
-                    if "color" in rule:
-                        base["color"] = sanitize_hex_color(rule.get("color"), default=base["color"])
-                    return base
-                custom_name = rule.get("name")
-                custom_desc = rule.get("description")
-                return {
-                    "id": cluster_id,
-                    "name": custom_name.strip() if isinstance(custom_name, str) and custom_name.strip() else cluster_id.replace("-", " ").title(),
-                    "description": custom_desc.strip() if isinstance(custom_desc, str) and custom_desc.strip() else "Custom configured thematic domain.",
-                    "color": sanitize_hex_color(rule.get("color"), default="#6366F1"),
-                }
-
-        # 2. Thematic Scoring across predefined taxonomy
-        scores: Dict[str, float] = {c["id"]: 0.0 for c in self.taxonomy}
         tokens = self._tokenize(f"{name} {' '.join(topics)}")
         desc_tokens = self._tokenize(f"{description} {readme}")
 
-        for cluster in self.taxonomy:
-            cid = cluster["id"]
-            priority = cluster.get("priority", 5)
-            kw_set = set(cluster["keywords"])
+        best_cluster: Optional[Dict[str, Any]] = None
+        best_score = 0.0
 
-            # Exact matching in repo name or topics (Weight 8.0 * priority factor)
-            name_topic_matches = tokens.intersection(kw_set)
-            if name_topic_matches:
-                scores[cid] += len(name_topic_matches) * (6.0 + priority * 0.5)
+        for cluster, kw_set, lang_set, name_weight, desc_weight in self._scored_taxonomy:
+            score = 0.0
+            # Name/topic hits outweigh prose matches so explicit repo tags dominate noisy READMEs
+            name_topic_hits = sum(1 for kw in kw_set if kw in tokens)
+            if name_topic_hits:
+                score += name_topic_hits * name_weight
 
-            # Keyword matching in description/readme (Weight 3.0 * priority factor)
-            desc_matches = desc_tokens.intersection(kw_set)
-            if desc_matches:
-                scores[cid] += len(desc_matches) * (2.0 + priority * 0.2)
+            desc_hits = sum(1 for kw in kw_set if kw in desc_tokens)
+            if desc_hits:
+                score += desc_hits * desc_weight
 
-            # Specialized Language affinity (Weight 1.5)
-            if lang in cluster.get("languages", []):
-                scores[cid] += 1.5
+            if lang in lang_set:
+                score += 1.5
 
-        # Pick the highest-scoring thematic cluster
-        best_cluster_id = max(scores, key=lambda k: scores[k])
-        if scores[best_cluster_id] > 0:
-            return self.taxonomy_by_id[best_cluster_id]
+            if score > best_score:
+                best_score = score
+                best_cluster = cluster
 
-        # 3. Fallback: Generic Cluster
+        if best_cluster is not None:
+            return best_cluster
+
         return {
             "id": "general-utilities",
             "name": "General & Utilities",
@@ -285,8 +303,8 @@ class RepositoryClusterer:
                     "color": safe_color,
                     "repositories": [],
                     "total_stars": 0,
-                    "languages": {},
-                    "tech_counts": {},
+                    "languages": Counter(),
+                    "tech_counts": Counter(),
                 }
 
             repo_copy = dict(repo)
@@ -294,22 +312,19 @@ class RepositoryClusterer:
             repo_copy["cluster_name"] = cluster["name"]
             repo_copy["cluster_color"] = safe_color
 
-            cluster_map[cid]["repositories"].append(repo_copy["id"])
-            cluster_map[cid]["total_stars"] += repo_copy.get("stars", 0)
-
-            lang = repo_copy.get("primary_language", "Other")
-            cluster_map[cid]["languages"][lang] = cluster_map[cid]["languages"].get(lang, 0) + 1
+            cdata = cluster_map[cid]
+            cdata["repositories"].append(repo_copy["id"])
+            cdata["total_stars"] += repo_copy.get("stars", 0)
+            cdata["languages"][repo_copy.get("primary_language", "Other")] += 1
 
             for tech in repo_copy.get("tech_stack", []):
                 if isinstance(tech, str) and tech.strip():
-                    t_clean = tech.strip()
-                    cluster_map[cid]["tech_counts"][t_clean] = cluster_map[cid]["tech_counts"].get(t_clean, 0) + 1
+                    cdata["tech_counts"][tech.strip()] += 1
 
             classified_repos.append(repo_copy)
 
         active_clusters: List[Dict[str, Any]] = []
         for cid, cdata in cluster_map.items():
-            top_langs = sorted(cdata["languages"].items(), key=lambda x: x[1], reverse=True)
             top_tech = sorted(cdata["tech_counts"].items(), key=lambda x: (-x[1], x[0].lower()))
             active_clusters.append({
                 "id": cid,
@@ -319,8 +334,8 @@ class RepositoryClusterer:
                 "repo_count": len(cdata["repositories"]),
                 "repositories": cdata["repositories"],
                 "total_stars": cdata["total_stars"],
-                "top_languages": [l[0] for l in top_langs[:3]],
-                "tech_stack": [t[0] for t in top_tech[:8]],
+                "top_languages": [lang for lang, _ in cdata["languages"].most_common(3)],
+                "tech_stack": [tech for tech, _ in top_tech[:8]],
             })
 
         active_clusters.sort(key=lambda x: x["repo_count"], reverse=True)

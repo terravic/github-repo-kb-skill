@@ -8,8 +8,9 @@ import os
 import sys
 from typing import Any, Dict, Optional
 
-# Ensure scripts directory is in python path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 
 from scripts.scanner import GitHubScanner
 from scripts.clusterer import RepositoryClusterer
@@ -19,17 +20,17 @@ from scripts.dashboard_generator import DashboardGenerator
 from scripts.query_engine import RepositoryQueryEngine
 from scripts.security_utils import (
     MAX_CONFIG_BYTES,
+    MAX_REPOS_LIMIT,
+    _is_within,
     delete_user_data,
     export_user_data,
-    is_placeholder_token,
     load_json_limited,
+    normalize_token,
     redact_secrets,
     strip_control_chars,
     validate_config_schema,
     validate_path_safe,
 )
-
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _display_path(path: Optional[str]) -> str:
@@ -39,9 +40,8 @@ def _display_path(path: Optional[str]) -> str:
     try:
         real_repo = os.path.realpath(REPO_ROOT)
         real_target = os.path.realpath(path)
-        if os.path.commonpath([real_repo, real_target]) == real_repo:
-            rel = os.path.relpath(real_target, real_repo)
-            return "." if rel == "." else rel
+        if _is_within(real_target, real_repo):
+            return os.path.relpath(real_target, real_repo)
     except (ValueError, OSError):
         pass
     return os.path.basename(path) if os.path.isabs(path) else path
@@ -52,12 +52,9 @@ def _peek_config_secret(config_path: Optional[str]) -> Optional[str]:
     if not config_path or not isinstance(config_path, str) or "\x00" in config_path:
         return None
     try:
-        if not os.path.isfile(config_path):
-            return None
         raw = load_json_limited(config_path, max_bytes=MAX_CONFIG_BYTES)
-        if isinstance(raw, dict) and isinstance(raw.get("auth_token"), str):
-            tok = raw["auth_token"].strip()
-            return None if is_placeholder_token(tok) else tok
+        if isinstance(raw, dict):
+            return normalize_token(raw.get("auth_token"))
     except Exception:
         return None
     return None
@@ -66,9 +63,10 @@ def _peek_config_secret(config_path: Optional[str]) -> Optional[str]:
 def load_config(config_path: str) -> Dict[str, Any]:
     """Load and validate scanner configuration JSON file against strict schema and size limits."""
     safe_path = validate_path_safe(config_path, for_write=False)
-    if not os.path.isfile(safe_path):
-        raise FileNotFoundError(f"Configuration file not found: '{config_path}'")
-    data = load_json_limited(safe_path, max_bytes=MAX_CONFIG_BYTES)
+    try:
+        data = load_json_limited(safe_path, max_bytes=MAX_CONFIG_BYTES)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Configuration file not found: '{config_path}'") from exc
     return validate_config_schema(data)
 
 
@@ -132,6 +130,82 @@ def query_knowledge_base(user_query: str, kb_path: Optional[str] = None) -> Dict
     return result
 
 
+def _resolve_token(token: Optional[str], config: Dict[str, Any]) -> Optional[str]:
+    cli_token = normalize_token(token)
+    cfg_token = normalize_token(config.get("auth_token"))
+    env_token = normalize_token(os.environ.get("GITHUB_TOKEN"))
+
+    if cli_token:
+        print(
+            "[Security Warning] Passing a GitHub token via --token exposes it in process listings "
+            "and shell history. Prefer setting the GITHUB_TOKEN environment variable instead.",
+            file=sys.stderr,
+        )
+    elif cfg_token:
+        print(
+            "[Security Warning] Plaintext 'auth_token' detected in configuration file. "
+            "Prefer setting the GITHUB_TOKEN environment variable and leaving 'auth_token' empty.",
+            file=sys.stderr,
+        )
+
+    return cli_token or cfg_token or env_token
+
+
+def _ingest_repositories(
+    scanner: GitHubScanner,
+    fixture_path: Optional[str],
+    target_url: Optional[str],
+    config: Dict[str, Any],
+    scan_opts: Dict[str, Any],
+    config_base_dir: str,
+    include_forks: bool,
+    include_archived: bool,
+    max_repos: int,
+) -> Dict[str, Any]:
+    if fixture_path is not None:
+        safe_fixture = validate_path_safe(fixture_path, for_write=False)
+        print(f"Loading offline synthetic dataset: {_display_path(safe_fixture)}")
+        return scanner.load_fixture(safe_fixture)
+
+    if target_url is not None:
+        # Explicit GitHub URL: fail closed on invalid URL, SSRF, or API error
+        print(f"Scanning public GitHub target: {strip_control_chars(target_url)}")
+        return scanner.scan_online(
+            url=target_url,
+            include_forks=include_forks,
+            include_archived=include_archived,
+            max_repos=max_repos,
+        )
+
+    if scan_opts.get("offline_fixture"):
+        # Config specifies an offline fixture -- confine within config base directory
+        safe_cfg_fixture = validate_path_safe(
+            scan_opts["offline_fixture"],
+            base_dir=config_base_dir,
+            must_be_within_base=True,
+            for_write=False,
+        )
+        print(f"Loading configured offline dataset: {_display_path(safe_cfg_fixture)}")
+        return scanner.load_fixture(safe_cfg_fixture)
+
+    cfg_target = config.get("target_url")
+    if cfg_target:
+        print(f"Scanning public GitHub target: {strip_control_chars(cfg_target)}")
+        return scanner.scan_online(
+            url=cfg_target,
+            include_forks=include_forks,
+            include_archived=include_archived,
+            max_repos=max_repos,
+        )
+
+    fallback_fixture = os.path.join(REPO_ROOT, "examples", "synthetic_sample_org.json")
+    if os.path.isfile(fallback_fixture):
+        print(f"No target URL specified. Loading sample demonstration dataset: {_display_path(fallback_fixture)}")
+        return scanner.load_fixture(fallback_fixture)
+
+    raise ValueError("No target GitHub URL or fixture specified. Please provide --url <github-address>.")
+
+
 def run_pipeline(
     target_url: Optional[str] = None,
     config_path: Optional[str] = None,
@@ -150,44 +224,20 @@ def run_pipeline(
     config: Dict[str, Any] = {}
     config_base_dir = os.getcwd()
     if config_path is not None:
-        safe_cfg_path = validate_path_safe(config_path, for_write=False)
-        if not os.path.isfile(safe_cfg_path):
-            raise FileNotFoundError(f"Configuration file not found: '{config_path}'")
-        config = load_config(safe_cfg_path)
-        config_base_dir = os.path.dirname(os.path.abspath(safe_cfg_path))
+        config = load_config(config_path)
+        config_base_dir = os.path.dirname(os.path.abspath(config_path.strip()))
 
-    scan_opts = config.get("scan_options", {}) if isinstance(config.get("scan_options"), dict) else {}
-
-    # Credential resolution with placeholder filtering and non-breaking security warnings
-    cli_token = None if is_placeholder_token(token) else token.strip() if isinstance(token, str) else None
-    cfg_raw_token = config.get("auth_token")
-    cfg_token = None if is_placeholder_token(cfg_raw_token) else cfg_raw_token.strip() if isinstance(cfg_raw_token, str) else None
-    env_raw_token = os.environ.get("GITHUB_TOKEN")
-    env_token = None if is_placeholder_token(env_raw_token) else env_raw_token.strip() if isinstance(env_raw_token, str) else None
-
-    if cli_token:
-        print(
-            "[Security Warning] Passing a GitHub token via --token exposes it in process listings "
-            "and shell history. Prefer setting the GITHUB_TOKEN environment variable instead.",
-            file=sys.stderr,
-        )
-    elif cfg_token:
-        print(
-            "[Security Warning] Plaintext 'auth_token' detected in configuration file. "
-            "Prefer setting the GITHUB_TOKEN environment variable and leaving 'auth_token' empty.",
-            file=sys.stderr,
-        )
-
-    resolved_token = cli_token or cfg_token or env_token
+    scan_opts = config.get("scan_options", {})
+    resolved_token = _resolve_token(token, config)
 
     raw_max_repos = scan_opts.get("max_repos", 100) if max_repos is None else max_repos
     if (
         isinstance(raw_max_repos, bool)
         or not isinstance(raw_max_repos, int)
         or raw_max_repos <= 0
-        or raw_max_repos > 1000
+        or raw_max_repos > MAX_REPOS_LIMIT
     ):
-        raise ValueError("max_repos must be an integer between 1 and 1000.")
+        raise ValueError(f"max_repos must be an integer between 1 and {MAX_REPOS_LIMIT}.")
     resolved_max_repos = raw_max_repos
 
     raw_include_forks = scan_opts.get("include_forks", False) if include_forks is None else include_forks
@@ -200,17 +250,10 @@ def run_pipeline(
         raise ValueError("include_archived must be a boolean.")
     resolved_include_archived = raw_include_archived
 
-    out_cfg = config.get("output", {}) if isinstance(config.get("output"), dict) else {}
+    out_cfg = config.get("output", {})
     generate_json = out_cfg.get("generate_json", True)
     generate_markdown = out_cfg.get("generate_markdown", True)
     generate_dashboard = out_cfg.get("generate_dashboard", True)
-    for flag_name, flag_val in (
-        ("generate_json", generate_json),
-        ("generate_markdown", generate_markdown),
-        ("generate_dashboard", generate_dashboard),
-    ):
-        if not isinstance(flag_val, bool):
-            raise ValueError(f"'output.{flag_name}' must be a boolean.")
 
     if output_dir is not None:
         resolved_out_dir = validate_path_safe(output_dir, for_write=True)
@@ -227,47 +270,17 @@ def run_pipeline(
 
     print("[Step 1/5] Ingesting repository metadata...")
     scanner = GitHubScanner(token=resolved_token)
-
-    if fixture_path is not None:
-        safe_fixture = validate_path_safe(fixture_path, for_write=False)
-        print(f"Loading offline synthetic dataset: {_display_path(safe_fixture)}")
-        raw_result = scanner.load_fixture(safe_fixture)
-    elif target_url is not None:
-        # Explicit GitHub URL: fail closed on invalid URL, SSRF, or API error
-        print(f"Scanning public GitHub target: {strip_control_chars(target_url)}")
-        raw_result = scanner.scan_online(
-            url=target_url,
-            include_forks=resolved_include_forks,
-            include_archived=resolved_include_archived,
-            max_repos=resolved_max_repos,
-        )
-    elif scan_opts.get("offline_fixture"):
-        # Config specifies an offline fixture -- confine within config base directory
-        safe_cfg_fixture = validate_path_safe(
-            scan_opts.get("offline_fixture"),
-            base_dir=config_base_dir,
-            must_be_within_base=True,
-            for_write=False,
-        )
-        print(f"Loading configured offline dataset: {_display_path(safe_cfg_fixture)}")
-        raw_result = scanner.load_fixture(safe_cfg_fixture)
-    else:
-        resolved_target = config.get("target_url")
-        if resolved_target:
-            print(f"Scanning public GitHub target: {strip_control_chars(resolved_target)}")
-            raw_result = scanner.scan_online(
-                url=resolved_target,
-                include_forks=resolved_include_forks,
-                include_archived=resolved_include_archived,
-                max_repos=resolved_max_repos,
-            )
-        else:
-            fallback_fixture = os.path.join(REPO_ROOT, "examples", "synthetic_sample_org.json")
-            if os.path.isfile(fallback_fixture):
-                print(f"No target URL specified. Loading sample demonstration dataset: {_display_path(fallback_fixture)}")
-                raw_result = scanner.load_fixture(fallback_fixture)
-            else:
-                raise ValueError("No target GitHub URL or fixture specified. Please provide --url <github-address>.")
+    raw_result = _ingest_repositories(
+        scanner=scanner,
+        fixture_path=fixture_path,
+        target_url=target_url,
+        config=config,
+        scan_opts=scan_opts,
+        config_base_dir=config_base_dir,
+        include_forks=resolved_include_forks,
+        include_archived=resolved_include_archived,
+        max_repos=resolved_max_repos,
+    )
 
     repositories = raw_result.get("repositories", [])
     metadata = raw_result.get("metadata", {})
@@ -346,7 +359,7 @@ def run_pipeline(
     }
 
 
-def main():
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="github-repo-kb: Scans any public GitHub account (organization or user), clusters codebases into functional domains, builds architecture knowledge graphs, generates interactive dashboards, and provides repository search."
     )
@@ -428,15 +441,28 @@ def main():
         action="store_true",
         help="Enable verbose output"
     )
+    return parser
 
-    args = parser.parse_args()
-    effective_config = (
-        args.config
-        if args.config is not None
-        else ("scanner_config.json" if os.path.isfile("scanner_config.json") else None)
+
+def main():
+    args = _build_parser().parse_args()
+    if args.config is not None:
+        effective_config = args.config
+    elif os.path.isfile("scanner_config.json"):
+        effective_config = "scanner_config.json"
+    else:
+        effective_config = None
+
+    pipeline_kwargs = dict(
+        target_url=args.url,
+        config_path=effective_config,
+        fixture_path=args.fixture,
+        output_dir=args.output_dir,
+        token=args.token,
+        max_repos=args.max_repos,
+        include_forks=args.include_forks,
+        verbose=args.verbose,
     )
-    cfg_secret = _peek_config_secret(effective_config)
-    runtime_secrets = [args.token, cfg_secret, os.environ.get("GITHUB_TOKEN")]
 
     try:
         if args.erase_user is not None:
@@ -461,16 +487,7 @@ def main():
                 raise ValueError("Query string must not be empty.")
             resolved_kb = args.kb
             if args.url is not None or args.fixture is not None:
-                res = run_pipeline(
-                    target_url=args.url,
-                    config_path=effective_config,
-                    fixture_path=args.fixture,
-                    output_dir=args.output_dir,
-                    token=args.token,
-                    max_repos=args.max_repos,
-                    include_forks=args.include_forks,
-                    verbose=args.verbose,
-                )
+                res = run_pipeline(**pipeline_kwargs)
                 if res.get("status") == "empty":
                     raise ValueError("Scan produced 0 repositories; cannot run query.")
                 if resolved_kb is None:
@@ -484,20 +501,12 @@ def main():
             query_knowledge_base(args.query, kb_path=resolved_kb)
             return
 
-        run_pipeline(
-            target_url=args.url,
-            config_path=effective_config,
-            fixture_path=args.fixture,
-            output_dir=args.output_dir,
-            token=args.token,
-            max_repos=args.max_repos,
-            include_forks=args.include_forks,
-            verbose=args.verbose,
-        )
+        run_pipeline(**pipeline_kwargs)
     except KeyboardInterrupt:
         print("\nOperation interrupted by user.", file=sys.stderr)
         sys.exit(130)
     except Exception as e:
+        runtime_secrets = [args.token, _peek_config_secret(effective_config), os.environ.get("GITHUB_TOKEN")]
         print(f"\n[Error] Operation failed: {redact_secrets(e, runtime_secrets)}", file=sys.stderr)
         if args.verbose:
             import traceback

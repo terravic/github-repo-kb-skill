@@ -13,14 +13,16 @@ import ipaddress
 import json
 import os
 import re
+import stat
 import urllib.parse
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 MAX_CONFIG_BYTES = 1 * 1024 * 1024      # 1 MB
 MAX_JSON_DATA_BYTES = 25 * 1024 * 1024  # 25 MB
 MAX_REGEX_LENGTH = 256
 MAX_STRING_FIELD_LENGTH = 4096
 MAX_TOPIC_ITEMS = 100
+MAX_REPOS_LIMIT = 1000
 
 _ALLOWED_CONFIG_ROOT_KEYS = frozenset(
     {"target_url", "auth_token", "scan_options", "clustering_rules", "output"}
@@ -66,6 +68,23 @@ if _RE_PARSER is None:  # pragma: no cover
 _MAX_REGEX_FINITE_REPEAT = 100
 _MAX_REGEX_UNBOUNDED_PER_BRANCH = 3
 _MAX_REGEX_DEPTH = 10
+_REGEX_REPEAT_OPS = frozenset(
+    op
+    for op in (
+        _RE_PARSER.MAX_REPEAT,
+        _RE_PARSER.MIN_REPEAT,
+        getattr(_RE_PARSER, "POSSESSIVE_REPEAT", None),
+    )
+    if op is not None
+)
+_REGEX_FORBIDDEN_OPS = frozenset(
+    {
+        _RE_PARSER.GROUPREF,
+        _RE_PARSER.GROUPREF_EXISTS,
+        _RE_PARSER.ASSERT,
+        _RE_PARSER.ASSERT_NOT,
+    }
+)
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 _PLACEHOLDER_TOKEN_PATTERNS = [
@@ -102,6 +121,13 @@ def is_placeholder_token(token: Optional[str]) -> bool:
     if not cleaned:
         return True
     return any(p.search(cleaned) for p in _PLACEHOLDER_TOKEN_PATTERNS)
+
+
+def normalize_token(token: Optional[str]) -> Optional[str]:
+    """Return stripped token string, or None when empty/placeholder/non-string."""
+    if is_placeholder_token(token):
+        return None
+    return token.strip()  # type: ignore[union-attr]
 
 
 def redact_secrets(text: Any, extra_secrets: Iterable[Optional[str]] = ()) -> str:
@@ -251,14 +277,18 @@ def write_text_safe(file_path: str, content: str) -> None:
         handle.write(content)
 
 
+def _reject_unknown_keys(mapping: Dict[str, Any], allowed: frozenset, label: str) -> None:
+    unknown = set(mapping.keys()) - allowed
+    if unknown:
+        raise ValueError(f"Undefined {label}: {sorted(unknown)}")
+
+
 def validate_config_schema(data: Any) -> Dict[str, Any]:
     """Validate configuration JSON against strict allowed keys and expected value types."""
     if not isinstance(data, dict):
         raise ValueError("Configuration root must be a JSON object.")
 
-    unknown_root = set(data.keys()) - _ALLOWED_CONFIG_ROOT_KEYS
-    if unknown_root:
-        raise ValueError(f"Undefined top-level configuration keys: {sorted(unknown_root)}")
+    _reject_unknown_keys(data, _ALLOWED_CONFIG_ROOT_KEYS, "top-level configuration keys")
 
     cleaned: Dict[str, Any] = dict(data)
 
@@ -271,16 +301,16 @@ def validate_config_schema(data: Any) -> Dict[str, Any]:
         scan_opts = cleaned["scan_options"]
         if not isinstance(scan_opts, dict):
             raise ValueError("'scan_options' must be a JSON object.")
-        unknown_scan = set(scan_opts.keys()) - _ALLOWED_SCAN_OPTION_KEYS
-        if unknown_scan:
-            raise ValueError(f"Undefined 'scan_options' keys: {sorted(unknown_scan)}")
+        _reject_unknown_keys(scan_opts, _ALLOWED_SCAN_OPTION_KEYS, "'scan_options' keys")
         for bkey in ("include_forks", "include_archived"):
             if bkey in scan_opts and not isinstance(scan_opts[bkey], bool):
                 raise ValueError(f"'scan_options.{bkey}' must be a boolean.")
         if "max_repos" in scan_opts:
             mr = scan_opts["max_repos"]
-            if isinstance(mr, bool) or not isinstance(mr, int) or mr <= 0 or mr > 1000:
-                raise ValueError("'scan_options.max_repos' must be an integer between 1 and 1000.")
+            if isinstance(mr, bool) or not isinstance(mr, int) or mr <= 0 or mr > MAX_REPOS_LIMIT:
+                raise ValueError(
+                    f"'scan_options.max_repos' must be an integer between 1 and {MAX_REPOS_LIMIT}."
+                )
         if "offline_fixture" in scan_opts and not isinstance(scan_opts["offline_fixture"], str):
             raise ValueError("'scan_options.offline_fixture' must be a string.")
 
@@ -288,9 +318,7 @@ def validate_config_schema(data: Any) -> Dict[str, Any]:
         out_opts = cleaned["output"]
         if not isinstance(out_opts, dict):
             raise ValueError("'output' must be a JSON object.")
-        unknown_out = set(out_opts.keys()) - _ALLOWED_OUTPUT_KEYS
-        if unknown_out:
-            raise ValueError(f"Undefined 'output' keys: {sorted(unknown_out)}")
+        _reject_unknown_keys(out_opts, _ALLOWED_OUTPUT_KEYS, "'output' keys")
         if "output_dir" in out_opts and (
             not isinstance(out_opts["output_dir"], str) or not out_opts["output_dir"].strip()
         ):
@@ -307,11 +335,7 @@ def validate_config_schema(data: Any) -> Dict[str, Any]:
         for idx, rule in enumerate(rules):
             if not isinstance(rule, dict):
                 raise ValueError(f"Clustering rule at index {idx} must be an object.")
-            unknown_rule = set(rule.keys()) - _ALLOWED_RULE_KEYS
-            if unknown_rule:
-                raise ValueError(
-                    f"Undefined keys in clustering rule at index {idx}: {sorted(unknown_rule)}"
-                )
+            _reject_unknown_keys(rule, _ALLOWED_RULE_KEYS, f"keys in clustering rule at index {idx}")
             for rkey in _ALLOWED_RULE_KEYS:
                 if rkey in rule and not isinstance(rule[rkey], str):
                     raise ValueError(f"'clustering_rules[{idx}].{rkey}' must be a string.")
@@ -323,9 +347,19 @@ def validate_config_schema(data: Any) -> Dict[str, Any]:
 
 def load_json_limited(path: str, max_bytes: int = MAX_JSON_DATA_BYTES) -> Any:
     """Safely load a UTF-8 JSON file (supporting optional BOM) enforcing a strict byte-size limit."""
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"JSON file not found: {path}")
-    with open(path, "rb") as f:
+    try:
+        f = open(path, "rb")
+    except (FileNotFoundError, IsADirectoryError) as exc:
+        raise FileNotFoundError(f"JSON file not found: {path}") from exc
+    with f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise FileNotFoundError(f"JSON file not found: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"JSON file '{os.path.basename(path)}' exceeds maximum allowed size "
+                f"({max_bytes} bytes)."
+            )
         raw = f.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise ValueError(
@@ -344,24 +378,14 @@ def _is_safe_regex_ast(
     if depth > _MAX_REGEX_DEPTH:
         return False
 
-    repeat_ops = {_RE_PARSER.MAX_REPEAT, _RE_PARSER.MIN_REPEAT}
-    if hasattr(_RE_PARSER, "POSSESSIVE_REPEAT"):
-        repeat_ops.add(_RE_PARSER.POSSESSIVE_REPEAT)
-    forbidden_ops = {
-        _RE_PARSER.GROUPREF,
-        _RE_PARSER.GROUPREF_EXISTS,
-        _RE_PARSER.ASSERT,
-        _RE_PARSER.ASSERT_NOT,
-    }
-
     prev_was_multi_repeat = False
     unbounded_in_seq = 0
 
     for op, av in nodes:
-        if op in forbidden_ops:
+        if op in _REGEX_FORBIDDEN_OPS:
             return False
 
-        if op in repeat_ops:
+        if op in _REGEX_REPEAT_OPS:
             min_c, max_c, sub = av
             is_variable = (min_c != max_c) or (max_c == _RE_PARSER.MAXREPEAT) or (max_c > 1)
             is_multi = (max_c == _RE_PARSER.MAXREPEAT) or (max_c > 1)
@@ -449,15 +473,19 @@ def _repo_belongs_to_user(repo: Dict[str, Any], user_lower: str) -> bool:
     full_name = str(repo.get("full_name") or "").lower()
     if full_name.startswith(user_lower + "/"):
         return True
-    html_url = str(repo.get("html_url") or "").lower()
-    for prefix in (
-        f"https://github.com/{user_lower}/",
-        f"http://github.com/{user_lower}/",
-        f"https://www.github.com/{user_lower}/",
-    ):
-        if html_url.startswith(prefix):
-            return True
-    return False
+    html_url = str(repo.get("html_url") or "").strip()
+    if not html_url:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(html_url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if (parsed.hostname or "").lower() not in ("github.com", "www.github.com"):
+        return False
+    path_parts = [seg for seg in parsed.path.split("/") if seg]
+    return len(path_parts) >= 2 and path_parts[0].lower() == user_lower
 
 
 def _neutralize_csv_cell(value: Any) -> str:
@@ -473,6 +501,68 @@ def _neutralize_csv_cell(value: Any) -> str:
     return text
 
 
+_CSV_EXPORT_FIELDS = (
+    "id",
+    "name",
+    "full_name",
+    "html_url",
+    "primary_language",
+    "cluster_id",
+    "cluster_name",
+    "stars",
+    "forks",
+    "open_issues",
+    "license",
+    "topics",
+    "description",
+)
+
+
+def _normalize_user_id(user_id: Any) -> str:
+    if not isinstance(user_id, str):
+        raise ValueError("user_id must be a non-empty GitHub handle.")
+    clean_uid = strip_control_chars(user_id).strip()
+    if not clean_uid:
+        raise ValueError("user_id must be a non-empty GitHub handle.")
+    return clean_uid
+
+
+def _load_user_kb(safe_dir: str) -> Optional[Tuple[Dict[str, Any], List[Any]]]:
+    kb_path = os.path.join(safe_dir, "knowledge_base.json")
+    try:
+        kb_data = load_json_limited(kb_path, max_bytes=MAX_JSON_DATA_BYTES)
+    except FileNotFoundError:
+        return None
+    if not isinstance(kb_data, dict):
+        raise ValueError("Knowledge base JSON root must be an object.")
+    meta = kb_data.get("metadata", {}) if isinstance(kb_data.get("metadata"), dict) else {}
+    repos = kb_data.get("repositories", []) if isinstance(kb_data.get("repositories"), list) else []
+    return meta, repos
+
+
+def _serialize_repos_csv(repos: List[Dict[str, Any]]) -> str:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=_CSV_EXPORT_FIELDS)
+    writer.writeheader()
+    for repo in repos:
+        row = {}
+        for field in _CSV_EXPORT_FIELDS:
+            val = repo.get(field, "")
+            if isinstance(val, list):
+                val = ";".join(str(x) for x in val)
+            row[field] = _neutralize_csv_cell(val)
+        writer.writerow(row)
+    return buf.getvalue()
+
+
+def _safe_unlink(file_path: str) -> bool:
+    if not os.path.lexists(file_path):
+        return False
+    assert_not_symlink_file(file_path)
+    os.remove(file_path)
+    return True
+
+
 def export_user_data(
     user_id: str,
     output_dir: str = "output",
@@ -482,19 +572,15 @@ def export_user_data(
     Export all stored repository records associated with a GitHub account handle
     in machine-readable JSON or CSV format (GDPR Art. 20 data portability).
     """
-    if not isinstance(user_id, str) or not user_id.strip():
-        raise ValueError("user_id must be a non-empty GitHub handle.")
-    clean_uid = strip_control_chars(user_id).strip()
-    if not clean_uid:
-        raise ValueError("user_id must be a non-empty GitHub handle.")
+    clean_uid = _normalize_user_id(user_id)
 
     fmt_lower = (fmt or "json").strip().lower()
     if fmt_lower not in ("json", "csv"):
         raise ValueError("Export format must be 'json' or 'csv'.")
 
     safe_dir = validate_path_safe(output_dir, for_write=False)
-    kb_path = os.path.join(safe_dir, "knowledge_base.json")
-    if not os.path.isfile(kb_path):
+    loaded = _load_user_kb(safe_dir)
+    if loaded is None:
         empty_payload = {
             "user_id": clean_uid,
             "metadata": {},
@@ -511,12 +597,7 @@ def export_user_data(
             "serialized": json.dumps(empty_payload, indent=2) if fmt_lower == "json" else "",
         }
 
-    kb_data = load_json_limited(kb_path, max_bytes=MAX_JSON_DATA_BYTES)
-    if not isinstance(kb_data, dict):
-        raise ValueError("Knowledge base JSON root must be an object.")
-
-    meta = kb_data.get("metadata", {}) if isinstance(kb_data.get("metadata"), dict) else {}
-    repos = kb_data.get("repositories", []) if isinstance(kb_data.get("repositories"), list) else []
+    meta, repos = loaded
     uid_lower = clean_uid.lower()
     matched_owner = str(meta.get("owner") or "").strip().lower() == uid_lower
 
@@ -536,33 +617,7 @@ def export_user_data(
         }
         serialized = json.dumps(payload, indent=2)
     else:
-        csv_fields = [
-            "id",
-            "name",
-            "full_name",
-            "html_url",
-            "primary_language",
-            "cluster_id",
-            "cluster_name",
-            "stars",
-            "forks",
-            "open_issues",
-            "license",
-            "topics",
-            "description",
-        ]
-        buf = io.StringIO()
-        writer = csv.DictWriter(buf, fieldnames=csv_fields)
-        writer.writeheader()
-        for r in matched_repos:
-            row = {}
-            for k in csv_fields:
-                val = r.get(k, "")
-                if isinstance(val, list):
-                    val = ";".join(str(x) for x in val)
-                row[k] = _neutralize_csv_cell(val)
-            writer.writerow(row)
-        serialized = buf.getvalue()
+        serialized = _serialize_repos_csv(matched_repos)
 
     return {
         "user_id": clean_uid,
@@ -580,11 +635,7 @@ def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]
     Permanently purge all stored metadata and generated artifacts associated with a
     GitHub user/owner handle across output files without soft-delete remnants (GDPR Art. 17).
     """
-    if not isinstance(user_id, str) or not user_id.strip():
-        raise ValueError("user_id must be a non-empty GitHub handle.")
-    clean_uid = strip_control_chars(user_id).strip()
-    if not clean_uid:
-        raise ValueError("user_id must be a non-empty GitHub handle.")
+    clean_uid = _normalize_user_id(user_id)
 
     safe_dir = validate_path_safe(output_dir, for_write=True)
     artifact_names = (
@@ -594,8 +645,8 @@ def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]
         "dashboard.html",
         "knowledge_base_export.json",
     )
-    kb_path = os.path.join(safe_dir, "knowledge_base.json")
-    if not os.path.isfile(kb_path):
+    loaded = _load_user_kb(safe_dir)
+    if loaded is None:
         return {
             "user_id": clean_uid,
             "purged": False,
@@ -604,12 +655,7 @@ def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]
             "regenerated_files": [],
         }
 
-    kb_data = load_json_limited(kb_path, max_bytes=MAX_JSON_DATA_BYTES)
-    if not isinstance(kb_data, dict):
-        raise ValueError("Knowledge base JSON root must be an object.")
-
-    meta = kb_data.get("metadata", {}) if isinstance(kb_data.get("metadata"), dict) else {}
-    repos = kb_data.get("repositories", []) if isinstance(kb_data.get("repositories"), list) else []
+    meta, repos = loaded
     uid_lower = clean_uid.lower()
     owner_matches = str(meta.get("owner") or "").strip().lower() == uid_lower
 
@@ -628,13 +674,11 @@ def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]
         }
 
     if owner_matches or len(remaining_repos) == 0:
-        removed_files: List[str] = []
-        for fname in artifact_names:
-            fpath = os.path.join(safe_dir, fname)
-            if os.path.lexists(fpath):
-                assert_not_symlink_file(fpath)
-                os.remove(fpath)
-                removed_files.append(fpath)
+        removed_files = [
+            fpath
+            for fname in artifact_names
+            if _safe_unlink(fpath := os.path.join(safe_dir, fname))
+        ]
         return {
             "user_id": clean_uid,
             "purged": True,
@@ -665,12 +709,8 @@ def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]
         clusters_data=clusters_data,
         graph_data=graph_data,
     )
-    removed_files = []
     export_path = os.path.join(safe_dir, "knowledge_base_export.json")
-    if os.path.lexists(export_path):
-        assert_not_symlink_file(export_path)
-        os.remove(export_path)
-        removed_files.append(export_path)
+    removed_files = [export_path] if _safe_unlink(export_path) else []
 
     regenerated = [
         kb_files["knowledge_base_json"],

@@ -17,12 +17,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from scripts.security_utils import (
     MAX_JSON_DATA_BYTES,
+    MAX_REPOS_LIMIT,
     MAX_STRING_FIELD_LENGTH,
     MAX_TOPIC_ITEMS,
     deterministic_id,
-    is_placeholder_token,
     is_public_ip,
     load_json_limited,
+    normalize_token,
     redact_secrets,
     sanitize_http_url,
     validate_path_safe,
@@ -32,10 +33,20 @@ ALLOWED_GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 ALLOWED_API_HOST = "api.github.com"
 _OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+_COMMON_TECH_KEYWORDS = (
+    "postgresql", "kubernetes", "tensorflow", "clickhouse", "terraform",
+    "postgres", "tailwind", "graphql", "pytorch", "fastapi", "angular",
+    "next.js", "express", "django", "spring", "docker", "react", "flask",
+    "kafka", "flink", "redis", "grpc", "vue",
+)
+_TECH_KEYWORDS_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(kw) for kw in _COMMON_TECH_KEYWORDS) + r")\b"
+)
 MAX_API_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MB per API page
 MAX_ERROR_BODY_BYTES = 4096
-MAX_ALLOWED_REPOS = 1000
+MAX_ALLOWED_REPOS = MAX_REPOS_LIMIT
 MAX_PAGES = 50
+_PER_PAGE = 100
 
 
 def _assert_safe_api_url(url: str, check_dns: bool = False) -> None:
@@ -84,12 +95,9 @@ class GitHubScanner:
     """Scanner for extracting repository data from any GitHub organization, user, or fixture."""
 
     def __init__(self, token: Optional[str] = None, user_agent: str = "github-repo-kb-scanner/1.0"):
-        candidate_token = token if not is_placeholder_token(token) else None
-        env_token = os.environ.get("GITHUB_TOKEN")
-        if candidate_token is None and not is_placeholder_token(env_token):
-            candidate_token = env_token
-        self.token = candidate_token.strip() if isinstance(candidate_token, str) else None
+        self.token = normalize_token(token) or normalize_token(os.environ.get("GITHUB_TOKEN"))
         self.user_agent = user_agent
+        self._ssl_ctx: Optional[ssl.SSLContext] = None
 
     @staticmethod
     def parse_github_url(url: str) -> Tuple[str, str, Optional[str]]:
@@ -160,10 +168,12 @@ class GitHubScanner:
 
     def _build_opener(self) -> urllib.request.OpenerDirector:
         """Build a direct HTTPS-only opener (no ambient proxy) with TLS >= 1.2 and restricted redirects."""
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        if self._ssl_ctx is None:
+            ssl_ctx = ssl.create_default_context()
+            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            self._ssl_ctx = ssl_ctx
         proxy_handler = urllib.request.ProxyHandler({})
-        https_handler = urllib.request.HTTPSHandler(context=ssl_ctx)
+        https_handler = urllib.request.HTTPSHandler(context=self._ssl_ctx)
         return urllib.request.build_opener(proxy_handler, https_handler, _SafeGitHubRedirectHandler())
 
     def _make_api_request(self, url: str) -> Tuple[int, Any, Dict[str, str]]:
@@ -212,6 +222,74 @@ class GitHubScanner:
         except Exception as e:
             return (0, {"error": redact_secrets(e, [self.token])}, {})
 
+    def _raise_api_error(self, status: int, data: Any, context: str) -> None:
+        if status == 403 or "rate limit" in str(data).lower():
+            raise PermissionError(
+                f"GitHub API rate limit exceeded ({status}). "
+                "Provide a GITHUB_TOKEN environment variable or use an offline fixture."
+            )
+        raw_err = data.get("error", "Unknown error") if isinstance(data, dict) else "Unknown error"
+        err_msg = redact_secrets(raw_err, [self.token])
+        raise RuntimeError(f"{context} (HTTP {status}): {err_msg}")
+
+    def _fetch_single_repo(self, owner: str, repo_name: str, owner_q: str, repo_q: str) -> List[Dict[str, Any]]:
+        api_url = f"https://api.github.com/repos/{owner_q}/{repo_q}"
+        status, data, _ = self._make_api_request(api_url)
+        if status == 200 and isinstance(data, dict):
+            return [self._normalize_repo(data)]
+        self._raise_api_error(status, data, f"Failed to fetch repository {owner}/{repo_name}")
+        return []
+
+    def _fetch_owner_repos(
+        self,
+        owner: str,
+        owner_q: str,
+        include_forks: bool,
+        include_archived: bool,
+        bounded_max_repos: int,
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        repos: List[Dict[str, Any]] = []
+        page = 1
+        is_org = True
+        while len(repos) < bounded_max_repos and page <= MAX_PAGES:
+            endpoint = "orgs" if is_org else "users"
+            api_url = f"https://api.github.com/{endpoint}/{owner_q}/repos?per_page={_PER_PAGE}&page={page}&sort=updated"
+            status, data, _ = self._make_api_request(api_url)
+
+            if status == 404 and page == 1 and is_org:
+                is_org = False
+                api_url = f"https://api.github.com/users/{owner_q}/repos?per_page={_PER_PAGE}&page={page}&sort=updated"
+                status, data, _ = self._make_api_request(api_url)
+
+            if status != 200:
+                if page == 1 and status == 404:
+                    raise ValueError(f"GitHub public account '{owner}' not found as an organization or user.")
+                self._raise_api_error(status, data, f"GitHub API request failed for '{owner}' on page {page}")
+
+            if not isinstance(data, list):
+                raise RuntimeError(
+                    f"Unexpected GitHub API payload for '{owner}' on page {page}: expected repository list."
+                )
+            if not data:
+                break
+
+            for raw_repo in data:
+                if not isinstance(raw_repo, dict):
+                    continue
+                if not include_forks and raw_repo.get("fork", False):
+                    continue
+                if not include_archived and raw_repo.get("archived", False):
+                    continue
+                repos.append(self._normalize_repo(raw_repo))
+                if len(repos) >= bounded_max_repos:
+                    break
+
+            if len(data) < _PER_PAGE:
+                break
+            page += 1
+
+        return repos, ("organization" if is_org else "user")
+
     def scan_online(
         self,
         url: str,
@@ -230,7 +308,6 @@ class GitHubScanner:
         owner_q = urllib.parse.quote(owner, safe="")
         repo_q = urllib.parse.quote(repo_name, safe="") if repo_name else None
 
-        repos: List[Dict[str, Any]] = []
         target_info: Dict[str, Any] = {
             "input_url": url,
             "target_url": (
@@ -246,70 +323,12 @@ class GitHubScanner:
         }
 
         if target_type == "repo":
-            api_url = f"https://api.github.com/repos/{owner_q}/{repo_q}"
-            status, data, headers = self._make_api_request(api_url)
-            if status == 200 and isinstance(data, dict):
-                normalized = self._normalize_repo(data)
-                repos.append(normalized)
-            else:
-                err_msg = redact_secrets(data.get("error", "Unknown error") if isinstance(data, dict) else "Unknown error", [self.token])
-                if status == 403 or "rate limit" in str(data).lower():
-                    raise PermissionError(
-                        f"GitHub API rate limit exceeded ({status}). "
-                        "Provide a GITHUB_TOKEN environment variable or use an offline fixture."
-                    )
-                raise RuntimeError(f"Failed to fetch repository {owner}/{repo_name} (HTTP {status}): {err_msg}")
+            repos = self._fetch_single_repo(owner, repo_name or "", owner_q, repo_q or "")
         else:
-            page = 1
-            is_org = True
-            while len(repos) < bounded_max_repos and page <= MAX_PAGES:
-                endpoint = "orgs" if is_org else "users"
-                api_url = f"https://api.github.com/{endpoint}/{owner_q}/repos?per_page=100&page={page}&sort=updated"
-                status, data, headers = self._make_api_request(api_url)
-
-                if status == 404 and page == 1 and is_org:
-                    # Fallback to user repos if org returned 404
-                    is_org = False
-                    api_url = f"https://api.github.com/users/{owner_q}/repos?per_page=100&page={page}&sort=updated"
-                    status, data, headers = self._make_api_request(api_url)
-
-                if status != 200:
-                    if status == 403 or "rate limit" in str(data).lower():
-                        raise PermissionError(
-                            f"GitHub API rate limit exceeded ({status}). "
-                            "Provide a GITHUB_TOKEN environment variable or use a fixture."
-                        )
-                    if page == 1 and status == 404:
-                        raise ValueError(f"GitHub public account '{owner}' not found as an organization or user.")
-                    err_msg = redact_secrets(
-                        data.get("error", "Unknown error") if isinstance(data, dict) else "Unknown error",
-                        [self.token],
-                    )
-                    raise RuntimeError(
-                        f"GitHub API request failed for '{owner}' on page {page} (HTTP {status}): {err_msg}"
-                    )
-
-                if not isinstance(data, list):
-                    raise RuntimeError(
-                        f"Unexpected GitHub API payload for '{owner}' on page {page}: expected repository list."
-                    )
-                if len(data) == 0:
-                    break
-
-                for raw_repo in data:
-                    if not isinstance(raw_repo, dict):
-                        continue
-                    if not include_forks and raw_repo.get("fork", False):
-                        continue
-                    if not include_archived and raw_repo.get("archived", False):
-                        continue
-                    repos.append(self._normalize_repo(raw_repo))
-                    if len(repos) >= bounded_max_repos:
-                        break
-
-                page += 1
-
-            target_info["entity_type"] = "organization" if is_org else "user"
+            repos, entity_type = self._fetch_owner_repos(
+                owner, owner_q, include_forks, include_archived, bounded_max_repos
+            )
+            target_info["entity_type"] = entity_type
 
         return {
             "metadata": target_info,
@@ -369,6 +388,19 @@ class GitHubScanner:
         }
 
     @staticmethod
+    def _clean_str_list(items: Any, max_len: int, lower: bool = False) -> List[str]:
+        if not isinstance(items, list):
+            return []
+        cleaned: List[str] = []
+        for item in items[:MAX_TOPIC_ITEMS]:
+            if isinstance(item, (str, int)) and not isinstance(item, bool):
+                val = str(item)
+                if lower:
+                    val = val.lower()
+                cleaned.append(val[:max_len])
+        return cleaned
+
+    @staticmethod
     def _coerce_nonneg_int(value: Any, default: int = 0) -> int:
         if isinstance(value, bool) or value is None:
             return default
@@ -390,9 +422,6 @@ class GitHubScanner:
         )
         description = str(raw.get("description") or "No description provided.")[:MAX_STRING_FIELD_LENGTH]
         language = str(raw.get("language") or raw.get("primary_language") or "Other")[:128]
-        topics = raw.get("topics") or []
-        if not isinstance(topics, list):
-            topics = []
         stars = self._coerce_nonneg_int(raw.get("stargazers_count", raw.get("stars", 0)))
         forks = self._coerce_nonneg_int(raw.get("forks_count", raw.get("forks", 0)))
         open_issues = self._coerce_nonneg_int(raw.get("open_issues_count", raw.get("open_issues", 0)))
@@ -413,46 +442,18 @@ class GitHubScanner:
         raw_deps = raw.get("dependencies", [])
         if isinstance(raw_deps, dict):
             dependencies = [str(k)[:256] for k in list(raw_deps.keys())[:MAX_TOPIC_ITEMS]]
-        elif isinstance(raw_deps, list):
-            dependencies = [
-                str(d)[:256]
-                for d in raw_deps[:MAX_TOPIC_ITEMS]
-                if isinstance(d, (str, int)) and not isinstance(d, bool)
-            ]
         else:
-            dependencies = []
+            dependencies = self._clean_str_list(raw_deps, max_len=256)
 
-        tags = sorted(
-            set(
-                str(t).lower()[:128]
-                for t in topics[:MAX_TOPIC_ITEMS]
-                if isinstance(t, (str, int)) and not isinstance(t, bool)
-            )
-        )
+        tags = sorted(set(self._clean_str_list(raw.get("topics"), max_len=128, lower=True)))
 
-        # Automatically extract tech stack from language, topics, and description
-        raw_tech = raw.get("tech_stack", [])
-        tech_set = (
-            set(
-                str(t)[:128]
-                for t in raw_tech[:MAX_TOPIC_ITEMS]
-                if isinstance(t, (str, int)) and not isinstance(t, bool)
-            )
-            if isinstance(raw_tech, list)
-            else set()
-        )
+        tech_set = set(self._clean_str_list(raw.get("tech_stack"), max_len=128))
         if language and language != "Other":
             tech_set.add(language)
 
-        common_tech_keywords = [
-            "react", "vue", "angular", "next.js", "tailwind", "fastapi", "django", "flask",
-            "express", "spring", "grpc", "graphql", "kafka", "flink", "postgres", "postgresql",
-            "redis", "docker", "kubernetes", "terraform", "pytorch", "tensorflow", "clickhouse"
-        ]
         text_corpus = f"{name} {description} {' '.join(tags)}".lower()
-        for kw in common_tech_keywords:
-            if re.search(r"\b" + re.escape(kw) + r"\b", text_corpus):
-                tech_set.add(kw.title())
+        for match in _TECH_KEYWORDS_RE.finditer(text_corpus):
+            tech_set.add(match.group(0).title())
 
         raw_id = raw.get("id")
         if isinstance(raw_id, int) and not isinstance(raw_id, bool):
@@ -480,6 +481,6 @@ class GitHubScanner:
             "is_archived": is_archived,
             "license": license_name,
             "dependencies": dependencies,
-            "tech_stack": sorted(list(tech_set)),
+            "tech_stack": sorted(tech_set),
             "readme_summary": str(raw.get("readme_summary") or "")[:MAX_STRING_FIELD_LENGTH],
         }

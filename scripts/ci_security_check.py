@@ -82,14 +82,16 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def check_required_files(errors: List[str]) -> None:
+def check_required_files() -> List[str]:
+    errors: List[str] = []
     for rel in REQUIRED_FILES:
-        full = os.path.join(REPO_ROOT, rel)
-        if not os.path.isfile(full):
+        if not os.path.isfile(os.path.join(REPO_ROOT, rel)):
             errors.append(f"[MISSING] Required compliance/security file missing: {rel}")
+    return errors
 
 
-def check_vendor_integrity(errors: List[str]) -> None:
+def check_vendor_integrity() -> List[str]:
+    errors: List[str] = []
     for rel, expected in EXPECTED_VENDOR_HASHES.items():
         full = os.path.join(REPO_ROOT, rel)
         if not os.path.isfile(full):
@@ -100,9 +102,25 @@ def check_vendor_integrity(errors: List[str]) -> None:
             errors.append(
                 f"[VENDOR] SHA-256 mismatch for {rel}: expected {expected}, got {actual}"
             )
+    return errors
 
 
-def check_secrets(errors: List[str]) -> None:
+def _scan_file_for_secrets(full_path: str, rel_path: str) -> List[str]:
+    try:
+        with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read()
+    except OSError:
+        return []
+    found: List[str] = []
+    for label, pat in SECRET_REGEXES:
+        for match in pat.finditer(content):
+            line_no = content.count("\n", 0, match.start()) + 1
+            found.append(f"[SECRET] Potential {label} detected in {rel_path}:{line_no}")
+    return found
+
+
+def check_secrets() -> List[str]:
+    errors: List[str] = []
     for root, dirs, files in os.walk(REPO_ROOT):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for fname in files:
@@ -113,38 +131,27 @@ def check_secrets(errors: List[str]) -> None:
             rel = os.path.relpath(full, REPO_ROOT)
             if rel in SKIP_SECRET_SCAN_RELPATHS:
                 continue
-            try:
-                with open(full, "r", encoding="utf-8", errors="ignore") as f:
-                    content = f.read()
-            except OSError:
-                continue
-            for label, pat in SECRET_REGEXES:
-                for match in pat.finditer(content):
-                    line_no = content.count("\n", 0, match.start()) + 1
-                    errors.append(
-                        f"[SECRET] Potential {label} detected in {rel}:{line_no}"
-                    )
+            errors.extend(_scan_file_for_secrets(full, rel))
+    return errors
 
 
 ALLOWED_RUNTIME_HOSTS = {"api.github.com", "github.com", "www.github.com"}
 
 
-def check_dashboard_html(rel_path: str, errors: List[str]) -> None:
+def check_dashboard_html(rel_path: str) -> List[str]:
+    errors: List[str] = []
     full = os.path.join(REPO_ROOT, rel_path)
     if not os.path.isfile(full):
-        errors.append(f"[DASHBOARD] Missing dashboard artifact: {rel_path}")
-        return
+        return [f"[DASHBOARD] Missing dashboard artifact: {rel_path}"]
 
     with open(full, "r", encoding="utf-8") as f:
         html_text = f.read()
 
-    # 1. External script / stylesheet checks
     if re.search(r"<script[^>]+src\s*=", html_text, re.IGNORECASE):
         errors.append(f"[DASHBOARD] External <script src=...> tag found in {rel_path}")
     if re.search(r"<link[^>]+href\s*=\s*[\"']https?://", html_text, re.IGNORECASE):
         errors.append(f"[DASHBOARD] External <link href=http...> found in {rel_path}")
 
-    # 2. Referrer-Policy meta and semantic HTML landmark checks
     if not re.search(
         r'<meta\s+name="referrer"\s+content="no-referrer"\s*/?>', html_text, re.IGNORECASE
     ):
@@ -153,7 +160,6 @@ def check_dashboard_html(rel_path: str, errors: List[str]) -> None:
         if not re.search(rf"<{landmark}\b", html_text, re.IGNORECASE):
             errors.append(f"[DASHBOARD] Missing semantic <{landmark}> landmark in {rel_path}")
 
-    # 3. CSP meta & exact SHA-256 script hash validation
     csp_match = re.search(
         r'<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"\s*/?>',
         html_text,
@@ -161,13 +167,13 @@ def check_dashboard_html(rel_path: str, errors: List[str]) -> None:
     )
     if not csp_match:
         errors.append(f"[DASHBOARD] Missing Content-Security-Policy meta tag in {rel_path}")
-        return
+        return errors
 
     csp_val = csp_match.group(1)
     script_src_match = re.search(r"script-src\s+([^;]+)", csp_val)
     if not script_src_match:
         errors.append(f"[DASHBOARD] Missing script-src directive in CSP in {rel_path}")
-        return
+        return errors
 
     script_src = script_src_match.group(1)
     if "'unsafe-inline'" in script_src or "'unsafe-eval'" in script_src:
@@ -179,37 +185,38 @@ def check_dashboard_html(rel_path: str, errors: List[str]) -> None:
     expected_d3_hex = EXPECTED_VENDOR_HASHES[os.path.join("scripts", "vendor", "d3.v7.min.js")]
     found_vendored_d3 = False
 
-    script_blocks = list(
-        re.finditer(r"<script([^>]*)>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE)
-    )
     exec_script_count = 0
     non_vendor_parts: List[str] = []
+    html_only_parts: List[str] = []
     last_end = 0
 
-    for m in script_blocks:
+    for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE):
         attrs, body = m.group(1), m.group(2)
-        non_vendor_parts.append(html_text[last_end : m.start()])
+        outside_chunk = html_text[last_end : m.start()]
+        non_vendor_parts.append(outside_chunk)
+        html_only_parts.append(outside_chunk)
         last_end = m.end()
 
         if re.search(r'type\s*=\s*["\']application/json["\']', attrs, re.IGNORECASE):
             continue
 
         exec_script_count += 1
-        raw_bytes = body.encode("utf-8")
-        hex_digest = hashlib.sha256(raw_bytes).hexdigest()
-        b64_digest = base64.b64encode(hashlib.sha256(raw_bytes).digest()).decode("ascii")
+        sha = hashlib.sha256(body.encode("utf-8"))
+        b64_digest = base64.b64encode(sha.digest()).decode("ascii")
         token = f"'sha256-{b64_digest}'"
         if token not in allowed_hashes:
             errors.append(
                 f"[DASHBOARD] Executable <script> block #{exec_script_count} hash {token} "
                 f"not listed in CSP script-src in {rel_path}"
             )
-        if hex_digest == expected_d3_hex:
+        if sha.hexdigest() == expected_d3_hex:
             found_vendored_d3 = True
         else:
             non_vendor_parts.append(body)
 
-    non_vendor_parts.append(html_text[last_end:])
+    tail_chunk = html_text[last_end:]
+    non_vendor_parts.append(tail_chunk)
+    html_only_parts.append(tail_chunk)
 
     if exec_script_count < 2:
         errors.append(
@@ -220,7 +227,7 @@ def check_dashboard_html(rel_path: str, errors: List[str]) -> None:
             f"[DASHBOARD] Verified vendored D3 v7.9.0 script block not found in {rel_path}"
         )
 
-    # 4. Verify all external URLs outside vendored D3/data block belong strictly to runtime host allowlist
+    # Verify all external URLs outside vendored D3/data block belong strictly to runtime host allowlist
     non_vendor_text = "\n".join(non_vendor_parts)
     for url_match in re.finditer(r"https?://([A-Za-z0-9._-]+)", non_vendor_text, re.IGNORECASE):
         host = url_match.group(1).lower()
@@ -229,24 +236,22 @@ def check_dashboard_html(rel_path: str, errors: List[str]) -> None:
                 f"[DASHBOARD] Unauthorized third-party host '{host}' referenced in {rel_path}"
             )
 
-    # 5. Verify zero inline HTML event handlers outside <script> blocks
-    html_without_scripts = re.sub(
-        r"<script\b[^>]*>.*?</script>", "", html_text, flags=re.DOTALL | re.IGNORECASE
-    )
-    handler_match = INLINE_HANDLER_RE.search(html_without_scripts)
+    # Verify zero inline HTML event handlers outside <script> blocks
+    handler_match = INLINE_HANDLER_RE.search("".join(html_only_parts))
     if handler_match:
         errors.append(
             f"[DASHBOARD] Inline HTML event handler '{handler_match.group(0).strip()}' found in {rel_path}"
         )
+    return errors
 
 
 def main() -> int:
     errors: List[str] = []
-    check_required_files(errors)
-    check_vendor_integrity(errors)
-    check_secrets(errors)
-    check_dashboard_html(os.path.join("output", "dashboard.html"), errors)
-    check_dashboard_html(os.path.join("examples", "sample_output", "dashboard.html"), errors)
+    errors.extend(check_required_files())
+    errors.extend(check_vendor_integrity())
+    errors.extend(check_secrets())
+    errors.extend(check_dashboard_html(os.path.join("output", "dashboard.html")))
+    errors.extend(check_dashboard_html(os.path.join("examples", "sample_output", "dashboard.html")))
 
     if errors:
         print("SECURITY CHECK FAILED:", file=sys.stderr)

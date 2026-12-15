@@ -13,9 +13,14 @@ import html
 import json
 import os
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
+from scripts.clusterer import THEMATIC_TAXONOMY
+from scripts.query_engine import GENERIC_TERMS, STOP_WORDS, SYNONYMS
 from scripts.security_utils import validate_path_safe, write_text_safe
+
+_CLOSING_SCRIPT_BYTES_RE = re.compile(rb"</script", re.IGNORECASE)
+_TEMPLATE_TOKEN_RE = re.compile(r"__[A-Z0-9_]+__")
 
 
 class DashboardGenerator:
@@ -32,24 +37,30 @@ class DashboardGenerator:
         self.output_dir = output_dir
 
     @classmethod
-    def _load_vendored_d3(cls) -> str:
-        """Load vendored D3.js v7 bundle and verify its pinned SHA-256 integrity hash."""
+    def _load_vendored_d3_with_csp(cls) -> Tuple[str, str]:
+        """Load vendored D3.js v7 bundle, verify pinned SHA-256, and return (source, csp_token)."""
         if not os.path.isfile(cls.VENDOR_D3_PATH):
             raise RuntimeError(
                 f"Vendored D3 bundle not found at '{cls.VENDOR_D3_PATH}'."
             )
         with open(cls.VENDOR_D3_PATH, "rb") as f:
             raw_bytes = f.read()
-        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        sha = hashlib.sha256(raw_bytes)
+        actual_sha = sha.hexdigest()
         if actual_sha != cls.VENDOR_D3_SHA256:
             raise RuntimeError(
                 f"Vendored D3 SHA-256 integrity mismatch: expected {cls.VENDOR_D3_SHA256}, "
                 f"got {actual_sha}."
             )
-        script_text = raw_bytes.decode("utf-8")
-        if "</script" in script_text.lower():
+        if _CLOSING_SCRIPT_BYTES_RE.search(raw_bytes):
             raise RuntimeError("Vendored D3 bundle contains unexpected closing script tag.")
-        return script_text
+        csp_token = f"'sha256-{base64.b64encode(sha.digest()).decode('ascii')}'"
+        return raw_bytes.decode("utf-8"), csp_token
+
+    @classmethod
+    def _load_vendored_d3(cls) -> str:
+        """Load vendored D3.js v7 bundle and verify its pinned SHA-256 integrity hash."""
+        return cls._load_vendored_d3_with_csp()[0]
 
     @staticmethod
     def _safe_json_for_script(data: Any) -> str:
@@ -104,10 +115,9 @@ class DashboardGenerator:
 
     def _build_html(self, data: Dict[str, Any]) -> str:
         json_data_str = self._safe_json_for_script(data)
-        d3_script_body = self._load_vendored_d3()
+        d3_script_body, d3_hash = self._load_vendored_d3_with_csp()
         app_script_body = self._get_app_script()
 
-        d3_hash = self._csp_sha256(d3_script_body)
         app_hash = self._csp_sha256(app_script_body)
         csp_content = (
             "default-src 'none'; "
@@ -125,14 +135,14 @@ class DashboardGenerator:
         owner_name = str(meta.get("owner", "") or "")
         target_url = str(meta.get("input_url", "") or "")
 
-        if not target_url or target_url == "GitHub Target":
+        if not target_url:
             target_display = "Target: None (Enter a GitHub URL above to scan)"
             input_value = ""
         else:
             target_display = f"Target: {target_url}"
             input_value = target_url
 
-        if not owner_name or owner_name == "Repository Organization":
+        if not owner_name:
             title_name = "Repository Architecture Dashboard"
         else:
             title_name = f"Repository Architecture Dashboard - {owner_name}"
@@ -1507,18 +1517,28 @@ class DashboardGenerator:
             "__D3_SCRIPT__": d3_script_body,
             "__APP_SCRIPT__": app_script_body,
         }
-        return re.sub(
-            r"__[A-Z0-9_]+__",
+        return _TEMPLATE_TOKEN_RE.sub(
             lambda match: replacements.get(match.group(0), match.group(0)),
             template,
         )
 
-    @staticmethod
-    def _get_app_script() -> str:
-        return r"""
+    @classmethod
+    def _get_app_script(cls) -> str:
+        js_constants = {
+            "__GENERIC_TERMS_JSON__": cls._safe_json_for_script(sorted(GENERIC_TERMS)),
+            "__STOP_WORDS_JSON__": cls._safe_json_for_script(sorted(STOP_WORDS)),
+            "__SYNONYMS_JSON__": cls._safe_json_for_script(
+                {k: sorted(v) for k, v in sorted(SYNONYMS.items())}
+            ),
+            "__TAXONOMY_JSON__": cls._safe_json_for_script(THEMATIC_TAXONOMY),
+        }
+        script_template = r"""
     const kbDataElement = document.getElementById('kb-data');
-    let KB_DATA = kbDataElement ? JSON.parse(kbDataElement.textContent) : {};
-    let INITIAL_KB_DATA = JSON.parse(JSON.stringify(KB_DATA));
+    const INITIAL_KB_JSON = kbDataElement ? kbDataElement.textContent : '{}';
+    let KB_DATA = JSON.parse(INITIAL_KB_JSON);
+    const INITIAL_KB_META = (KB_DATA && KB_DATA.metadata && typeof KB_DATA.metadata === 'object')
+      ? Object.assign({}, KB_DATA.metadata)
+      : {};
 
     let simulation;
     let svg, gClusters, gLinks, gEdgeLabels, gNodes, gNodeLabels;
@@ -1526,15 +1546,23 @@ class DashboardGenerator:
     let d3Zoom;
     let currentZoomTransform = { k: 1, x: 0, y: 0 };
     let semanticZoomRaf = null;
+    let lastScaleApplied = null;
+    let lastFocusKey = null;
+    let linkPathsScale = null;
+    let hullLineGen = null;
     let rawNodes = [];
     let rawLinks = [];
+    let nodeById = new Map();
+    let nodeByName = new Map();
+    let neighborsById = new Map();
+    let linksByNodeId = new Map();
     let activeClusterCenters = {};
-    let clusterRegionCache = [];
     let layoutBaseRadius = 360;
     let selectedNodeId = null;
     let hoveredNodeId = null;
     let isPhysicsPaused = false;
     let isScanning = false;
+    let rawJsonDirty = true;
     let activeClusterFilter = 'all';
     let activeEdgeFilter = 'all';
     let activeLabelMode = 'smart';
@@ -1546,37 +1574,26 @@ class DashboardGenerator:
     const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
     const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$/;
     const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
-
-    const GENERIC_TERMS = new Set([
-      "service", "engine", "system", "app", "application", "platform",
-      "manager", "data", "tool", "module", "base", "core", "handler", "worker"
+    const OCT_OFFSETS = [0, 1, 2, 3, 4, 5, 6, 7].map(i => [
+      Math.cos((i * Math.PI) / 4),
+      Math.sin((i * Math.PI) / 4)
     ]);
+    const LIVE_PRESET_URLS = {
+      pallets: 'https://github.com/pallets',
+      fastapi: 'https://github.com/fastapi'
+    };
 
-    const STOP_WORDS = new Set([
-      "a", "an", "the", "in", "on", "of", "for", "to", "with", "and", "or",
-      "is", "are", "do", "does", "have", "has", "want", "need", "looking",
-      "find", "which", "repo", "repository", "software", "program", "code",
-      "project", "i", "we", "can", "should", "me", "there", "any", "best",
-      "tell", "show", "give", "help", "about", "handling", "suited"
-    ]);
-
-    const SYNONYMS = {
-      auth: ["authentication", "oauth", "oauth2", "oidc", "login", "identity", "jwt", "rbac", "security", "sso"],
-      authentication: ["auth", "oauth", "oauth2", "oidc", "login", "identity", "jwt", "security"],
-      login: ["auth", "authentication", "oauth", "identity", "session", "signin"],
-      sdk: ["client", "library", "bindings", "api-client"],
-      client: ["sdk", "library", "frontend", "ui"],
-      ui: ["frontend", "portal", "dashboard", "interface", "react", "vue", "web"],
-      dashboard: ["ui", "portal", "frontend", "console", "admin"],
-      database: ["db", "sql", "postgres", "postgresql", "redis", "warehouse", "store"],
-      stream: ["streaming", "kafka", "pipeline", "queue", "events", "real-time"],
-      streaming: ["stream", "kafka", "pipeline", "events", "real-time"],
-      ai: ["ml", "model", "llm", "embeddings", "rag", "neural", "deep-learning"],
-      ml: ["ai", "model", "inference", "prediction", "anomaly"],
-      infra: ["infrastructure", "terraform", "kubernetes", "k8s", "helm", "devops", "deploy"],
-      infrastructure: ["infra", "terraform", "kubernetes", "k8s", "helm", "devops", "cloud"],
-      docs: ["documentation", "spec", "guide", "tutorial", "rfc", "openapi"],
-      documentation: ["docs", "spec", "guide", "reference"]
+    const GENERIC_TERMS = new Set(__GENERIC_TERMS_JSON__);
+    const STOP_WORDS = new Set(__STOP_WORDS_JSON__);
+    const SYNONYMS = __SYNONYMS_JSON__;
+    const CLIENT_TAXONOMY = __TAXONOMY_JSON__;
+    const GENERAL_CLUSTER = {
+      id: "general-utilities",
+      name: "General & Utilities",
+      description: "General purpose repositories and multi-disciplinary tools.",
+      color: "#64748B",
+      keywords: [],
+      languages: []
     };
 
     const SYNTHETIC_DEMO_REPOS = [
@@ -1602,10 +1619,13 @@ class DashboardGenerator:
       return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
 
+    function compileWordRegex(term) {
+      return new RegExp('(?:^|[^a-z0-9_])' + escapeRegExp(term) + '(?:$|[^a-z0-9_])');
+    }
+
     function wordMatch(term, text) {
       if (!term || !text) return false;
-      const re = new RegExp('(?:^|[^a-z0-9_])' + escapeRegExp(term) + '(?:$|[^a-z0-9_])');
-      return re.test(text);
+      return compileWordRegex(term).test(text);
     }
 
     function tokenizeForCluster(text) {
@@ -1845,6 +1865,15 @@ class DashboardGenerator:
       if (gEdgeLabels) gEdgeLabels.selectAll('*').remove();
     }
 
+    function syncRawJsonViewer() {
+      if (!rawJsonDirty) return;
+      const rawViewer = document.getElementById('raw-json-viewer');
+      if (rawViewer) {
+        rawViewer.value = JSON.stringify(KB_DATA, null, 2);
+        rawJsonDirty = false;
+      }
+    }
+
     function refreshAllViews() {
       resetSidebarDrawer();
       renderMetricSummary();
@@ -1853,9 +1882,10 @@ class DashboardGenerator:
       renderRepoTable();
       renderMatrix();
       populateDropdowns();
-      const rawViewer = document.getElementById('raw-json-viewer');
-      if (rawViewer) {
-        rawViewer.value = JSON.stringify(KB_DATA, null, 2);
+      rawJsonDirty = true;
+      const rawTab = document.getElementById('tab-raw');
+      if (rawTab && rawTab.classList && rawTab.classList.contains('active')) {
+        syncRawJsonViewer();
       }
     }
 
@@ -1869,6 +1899,10 @@ class DashboardGenerator:
       document.querySelectorAll('.tab-pane').forEach(p => {
         p.classList.toggle('active', p.id === tabId);
       });
+
+      if (tabId === 'tab-raw') {
+        syncRawJsonViewer();
+      }
 
       if (tabId === 'tab-graph' && svg) {
         const container = document.getElementById('graph-container');
@@ -1888,6 +1922,7 @@ class DashboardGenerator:
         btn.setAttribute('aria-pressed', next === 'light' ? 'true' : 'false');
         btn.setAttribute('aria-label', next === 'light' ? 'Switch to dark theme' : 'Switch to light theme');
       }
+      lastScaleApplied = null;
       updateSemanticZoom();
       showToast('Theme switched to ' + next);
     }
@@ -1929,31 +1964,94 @@ class DashboardGenerator:
     }
 
     function populateDropdowns() {
-      const clusterSelectGraph = document.getElementById('graph-cluster-filter');
-      const clusterSelectTable = document.getElementById('table-cluster-filter');
-
-      if (clusterSelectGraph) {
-        clusterSelectGraph.innerHTML = '<option value="all">All Clusters</option>';
-        (KB_DATA.clusters || []).forEach(c => {
-          const opt1 = document.createElement('option');
-          opt1.value = String(c.id || '');
-          opt1.textContent = String(c.name || c.id || '');
-          clusterSelectGraph.appendChild(opt1);
+      const clusters = KB_DATA.clusters || [];
+      ['graph-cluster-filter', 'table-cluster-filter'].forEach(selectId => {
+        const selectEl = document.getElementById(selectId);
+        if (!selectEl) return;
+        selectEl.innerHTML = '<option value="all">All Clusters</option>';
+        clusters.forEach(c => {
+          const opt = document.createElement('option');
+          opt.value = String(c.id || '');
+          opt.textContent = String(c.name || c.id || '');
+          selectEl.appendChild(opt);
         });
-      }
-
-      if (clusterSelectTable) {
-        clusterSelectTable.innerHTML = '<option value="all">All Clusters</option>';
-        (KB_DATA.clusters || []).forEach(c => {
-          const opt2 = document.createElement('option');
-          opt2.value = String(c.id || '');
-          opt2.textContent = String(c.name || c.id || '');
-          clusterSelectTable.appendChild(opt2);
-        });
-      }
+      });
     }
 
     /* D3.js Force Directed Graph (Spacious Cluster Layout + Semantic Zoom LOD) */
+    function getEndpointId(ep) {
+      return (ep && typeof ep === 'object' && ep.id !== undefined) ? String(ep.id) : String(ep);
+    }
+
+    function isWeakLink(d) {
+      return d.type === 'shares_tech' || d.type === 'cluster_peer';
+    }
+
+    function matchesEdgeFilter(l) {
+      if (activeEdgeFilter === 'depends_on') return l.type === 'depends_on';
+      if (activeEdgeFilter === 'cross_cluster') return Boolean(l.is_cross_cluster);
+      if (activeEdgeFilter === 'shares_tech') return l.type === 'shares_tech';
+      return true;
+    }
+
+    function createSpatialRectGrid(cellSize = 64) {
+      const cells = new Map();
+      const rects = [];
+      let queryStamp = 0;
+      const seenStamp = [];
+
+      function add(rect) {
+        const idx = rects.length;
+        rects.push(rect);
+        seenStamp.push(0);
+        const minCx = Math.floor(rect.x1 / cellSize);
+        const maxCx = Math.floor(rect.x2 / cellSize);
+        const minCy = Math.floor(rect.y1 / cellSize);
+        const maxCy = Math.floor(rect.y2 / cellSize);
+        for (let cx = minCx; cx <= maxCx; cx++) {
+          for (let cy = minCy; cy <= maxCy; cy++) {
+            const key = cx + ',' + cy;
+            let bucket = cells.get(key);
+            if (!bucket) {
+              bucket = [];
+              cells.set(key, bucket);
+            }
+            bucket.push(idx);
+          }
+        }
+      }
+
+      function measureOverlap(cand, stopOnFirst = false) {
+        queryStamp++;
+        let collides = false;
+        let overlapSum = 0;
+        const minCx = Math.floor(cand.x1 / cellSize);
+        const maxCx = Math.floor(cand.x2 / cellSize);
+        const minCy = Math.floor(cand.y1 / cellSize);
+        const maxCy = Math.floor(cand.y2 / cellSize);
+        for (let cx = minCx; cx <= maxCx; cx++) {
+          for (let cy = minCy; cy <= maxCy; cy++) {
+            const bucket = cells.get(cx + ',' + cy);
+            if (!bucket) continue;
+            for (let i = 0; i < bucket.length; i++) {
+              const idx = bucket[i];
+              if (seenStamp[idx] === queryStamp) continue;
+              seenStamp[idx] = queryStamp;
+              const other = rects[idx];
+              if (rectsOverlap(cand, other)) {
+                collides = true;
+                if (stopOnFirst) return { collides: true, overlapSum: 1 };
+                overlapSum += rectOverlapArea(cand, other);
+              }
+            }
+          }
+        }
+        return { collides, overlapSum };
+      }
+
+      return { add, measureOverlap };
+    }
+
     function clampVal(v, minV, maxV) {
       return Math.max(minV, Math.min(maxV, v));
     }
@@ -2009,7 +2107,7 @@ class DashboardGenerator:
 
       const centers = {};
       const cCount = activeClusters.length;
-      if (cCount === 0) return { centers, baseRadius: 320 * spacingMult, orderedClusters: [] };
+      if (cCount === 0) return { centers, baseRadius: 320 * spacingMult };
 
       const affinity = {};
       const totalCross = {};
@@ -2020,8 +2118,8 @@ class DashboardGenerator:
       const nodeClusterLookup = {};
       nodes.forEach(n => { nodeClusterLookup[String(n.id)] = n.cluster_id || 'general'; });
       (links || []).forEach(l => {
-        const sId = String(typeof l.source === 'object' ? l.source.id : l.source);
-        const tId = String(typeof l.target === 'object' ? l.target.id : l.target);
+        const sId = getEndpointId(l.source);
+        const tId = getEndpointId(l.target);
         const sc = l.source_cluster || nodeClusterLookup[sId];
         const tc = l.target_cluster || nodeClusterLookup[tId];
         if (sc && tc && sc !== tc && affinity[sc] && affinity[tc]) {
@@ -2057,7 +2155,7 @@ class DashboardGenerator:
 
       if (cCount === 1) {
         centers[ordered[0].id] = { x: 0, y: 0, angle: -Math.PI / 2, bubbleRadius: bubbleRadius(ordered[0].count) };
-        return { centers, baseRadius: Math.max(240, bubbleRadius(ordered[0].count) * 2), orderedClusters: ordered };
+        return { centers, baseRadius: Math.max(240, bubbleRadius(ordered[0].count) * 2) };
       }
 
       if (cCount === 2) {
@@ -2066,7 +2164,7 @@ class DashboardGenerator:
         const halfSep = Math.max(210 * spacingMult, (b0 + b1) * 0.65 + 90 * spacingMult);
         centers[ordered[0].id] = { x: -halfSep, y: 0, angle: Math.PI, bubbleRadius: b0 };
         centers[ordered[1].id] = { x: halfSep, y: 0, angle: 0, bubbleRadius: b1 };
-        return { centers, baseRadius: halfSep, orderedClusters: ordered };
+        return { centers, baseRadius: halfSep };
       }
 
       const interGap = 115 * spacingMult;
@@ -2091,7 +2189,7 @@ class DashboardGenerator:
         };
       });
 
-      return { centers, baseRadius, orderedClusters: ordered };
+      return { centers, baseRadius };
     }
 
     function seedNodePositions(nodes, centers, spacingMult) {
@@ -2130,7 +2228,7 @@ class DashboardGenerator:
           .id(d => d.id)
           .distance(d => d.is_cross_cluster ? crossDist : intraDist)
           .strength(d => {
-            const isWeak = d.type === 'shares_tech' || d.type === 'cluster_peer';
+            const isWeak = isWeakLink(d);
             if (d.is_cross_cluster) return isWeak ? 0.018 : 0.05;
             return isWeak ? 0.12 : 0.28;
           })
@@ -2148,6 +2246,63 @@ class DashboardGenerator:
         .force('clusterY', d3.forceY(d => (activeClusterCenters[d.cluster_id] ? activeClusterCenters[d.cluster_id].y : 0)).strength(0.24));
     }
 
+    function buildGraphIndexes(nodes, links) {
+      nodeById = new Map();
+      nodeByName = new Map();
+      neighborsById = new Map();
+      linksByNodeId = new Map();
+      const ensureLinkBucket = (id) => {
+        let bucket = linksByNodeId.get(id);
+        if (!bucket) {
+          bucket = { in: [], out: [], all: [] };
+          linksByNodeId.set(id, bucket);
+        }
+        return bucket;
+      };
+      const addNeighbor = (a, b) => {
+        let set = neighborsById.get(a);
+        if (!set) {
+          set = new Set();
+          neighborsById.set(a, set);
+        }
+        set.add(b);
+      };
+
+      nodes.forEach(n => {
+        nodeById.set(String(n.id), n);
+        if (n.name !== undefined && !nodeByName.has(n.name)) {
+          nodeByName.set(n.name, n);
+        }
+      });
+
+      const dirSet = new Set();
+      links.forEach(l => {
+        const s = getEndpointId(l.source);
+        const t = getEndpointId(l.target);
+        dirSet.add(s + '->' + t);
+        addNeighbor(s, t);
+        addNeighbor(t, s);
+        const srcBucket = ensureLinkBucket(s);
+        srcBucket.out.push(l);
+        srcBucket.all.push(l);
+        const tgtBucket = ensureLinkBucket(t);
+        tgtBucket.in.push(l);
+        if (t !== s) tgtBucket.all.push(l);
+      });
+
+      links.forEach((l, idx) => {
+        const s = getEndpointId(l.source);
+        const t = getEndpointId(l.target);
+        if (dirSet.has(t + '->' + s)) {
+          l._curveDir = s < t ? 1 : -1;
+          l._curveMag = 0.20;
+        } else {
+          l._curveDir = (idx % 2 === 0) ? 1 : -1;
+          l._curveMag = l.is_cross_cluster ? 0.14 : 0.10;
+        }
+      });
+    }
+
     function initGraph() {
       const container = document.getElementById('graph-container');
       if (!container || typeof d3 === 'undefined') return;
@@ -2161,26 +2316,12 @@ class DashboardGenerator:
       rawNodes = (KB_DATA.graph && KB_DATA.graph.nodes ? KB_DATA.graph.nodes : []).map(d => Object.assign({}, d));
       rawLinks = (KB_DATA.graph && KB_DATA.graph.links ? KB_DATA.graph.links : []).map(d => Object.assign({}, d));
       currentZoomTransform = d3.zoomIdentity;
+      lastScaleApplied = null;
+      lastFocusKey = null;
+      linkPathsScale = null;
       hoveredNodeId = null;
 
-      const dirSet = new Set();
-      rawLinks.forEach(l => {
-        const s = String(typeof l.source === 'object' ? l.source.id : l.source);
-        const t = String(typeof l.target === 'object' ? l.target.id : l.target);
-        dirSet.add(s + '->' + t);
-      });
-      rawLinks.forEach((l, idx) => {
-        const s = String(typeof l.source === 'object' ? l.source.id : l.source);
-        const t = String(typeof l.target === 'object' ? l.target.id : l.target);
-        const hasRev = dirSet.has(t + '->' + s);
-        if (hasRev) {
-          l._curveDir = s < t ? 1 : -1;
-          l._curveMag = 0.20;
-        } else {
-          l._curveDir = (idx % 2 === 0) ? 1 : -1;
-          l._curveMag = l.is_cross_cluster ? 0.14 : 0.10;
-        }
-      });
+      buildGraphIndexes(rawNodes, rawLinks);
 
       svg = d3.select('#graph-svg')
         .attr('viewBox', [0, 0, width, height])
@@ -2247,7 +2388,7 @@ class DashboardGenerator:
         .attr('class', d => {
           const classes = ['graph-link'];
           if (d.is_cross_cluster) classes.push('cross-cluster');
-          if (d.type === 'shares_tech' || d.type === 'cluster_peer') classes.push('weak-link');
+          if (isWeakLink(d)) classes.push('weak-link');
           return classes.join(' ');
         })
         .attr('marker-end', d => getLinkMarkerUrl(d, false));
@@ -2278,7 +2419,7 @@ class DashboardGenerator:
           }
         })
         .on('mouseover', handleNodeMouseOver)
-        .on('mousemove', handleNodeMouseMove)
+        .on('mousemove', positionTooltip)
         .on('mouseout', handleNodeMouseOut);
 
       nodeElements.append('circle')
@@ -2374,7 +2515,7 @@ class DashboardGenerator:
 
     function getLinkMarkerUrl(d, isHighlighted) {
       if (isHighlighted) return 'url(#arrow-highlight)';
-      if (d.type === 'shares_tech' || d.type === 'cluster_peer') return 'url(#arrow-weak)';
+      if (isWeakLink(d)) return 'url(#arrow-weak)';
       return d.is_cross_cluster ? 'url(#arrow-cross)' : 'url(#arrow-default)';
     }
 
@@ -2392,6 +2533,7 @@ class DashboardGenerator:
     function updateLinkPaths() {
       if (!linkElements) return;
       const k = Math.max(currentZoomTransform.k || 1, 0.1);
+      linkPathsScale = k;
       const padScale = 1 / Math.pow(k, 0.55);
 
       linkElements.attr('d', d => {
@@ -2446,11 +2588,10 @@ class DashboardGenerator:
       const spacingMult = getSpacingMultiplier();
       const hullPad = 46 * spacingMult;
       const byCluster = {};
-      let sumX = 0, sumY = 0, count = 0;
+      let sumY = 0, count = 0;
 
       rawNodes.forEach(n => {
         if (n.x === undefined || n.y === undefined) return;
-        sumX += n.x;
         sumY += n.y;
         count++;
         const cid = n.cluster_id || 'general';
@@ -2466,8 +2607,9 @@ class DashboardGenerator:
       });
 
       const graphMidY = count > 0 ? sumY / count : 0;
-      const hullLine = d3.line().curve(d3.curveCatmullRomClosed.alpha(0.5));
-      const octAngles = [0, 1, 2, 3, 4, 5, 6, 7].map(i => (i * Math.PI) / 4);
+      if (!hullLineGen) {
+        hullLineGen = d3.line().curve(d3.curveCatmullRomClosed.alpha(0.5));
+      }
 
       const clusterRegions = Object.values(byCluster).map(cluster => {
         const pts = [];
@@ -2475,15 +2617,15 @@ class DashboardGenerator:
         cluster.nodes.forEach(n => {
           cx += n.x;
           cy += n.y;
-          octAngles.forEach(a => {
-            pts.push([n.x + Math.cos(a) * hullPad, n.y + Math.sin(a) * hullPad]);
-          });
+          for (let i = 0; i < OCT_OFFSETS.length; i++) {
+            pts.push([n.x + OCT_OFFSETS[i][0] * hullPad, n.y + OCT_OFFSETS[i][1] * hullPad]);
+          }
         });
         cx /= cluster.nodes.length;
         cy /= cluster.nodes.length;
 
         const hull = d3.polygonHull(pts) || pts;
-        const pathD = hullLine(hull);
+        const pathD = hullLineGen(hull);
 
         let hullMinY = Infinity, hullMaxY = -Infinity;
         hull.forEach(p => {
@@ -2498,11 +2640,9 @@ class DashboardGenerator:
           color: cluster.color,
           pathD,
           cx,
-          cy,
           hullMinY,
           hullMaxY,
-          placeAbove,
-          count: cluster.nodes.length
+          placeAbove
         };
       });
 
@@ -2543,7 +2683,6 @@ class DashboardGenerator:
         .text(d => String(d.name || '').toUpperCase());
 
       groups.exit().remove();
-      clusterRegionCache = clusterRegions;
     }
 
     function scheduleSemanticZoom() {
@@ -2554,266 +2693,156 @@ class DashboardGenerator:
       });
     }
 
-    function updateSemanticZoom() {
-      if (!nodeElements || !nodeLabelElements) return;
-      const t = currentZoomTransform || (typeof d3 !== 'undefined' ? d3.zoomIdentity : { k: 1, x: 0, y: 0 });
-      const k = Math.max(t.k || 1, 0.08);
-      const tx = t.x || 0;
-      const ty = t.y || 0;
+    function updateGraphStrokeScales(k, strokeScale, focusKey) {
+      const scaleChanged = k !== lastScaleApplied;
+      const focusChanged = focusKey !== lastFocusKey;
 
-      const container = document.getElementById('graph-container');
-      const viewW = container ? (container.clientWidth || 900) : 900;
-      const viewH = container ? (container.clientHeight || 660) : 660;
-
-      const zoomBadge = document.getElementById('graph-zoom-level');
-      if (zoomBadge) {
-        zoomBadge.textContent = Math.round(k * 100) + '%';
-      }
-
-      const strokeScale = 1 / Math.pow(k, 0.55);
-      nodeElements.select('circle.node-circle')
-        .attr('r', d => getNodeWorldRadius(d, k))
-        .style('stroke-width', d => {
-          const isFocus = String(d.id) === String(selectedNodeId) || String(d.id) === String(hoveredNodeId);
-          return ((isFocus ? 3.2 : (d.is_hub ? 2.2 : 1.6)) * strokeScale) + 'px';
-        });
-
-      if (linkElements) {
-        linkElements.style('stroke-width', d => {
-          const isWeak = d.type === 'shares_tech' || d.type === 'cluster_peer';
-          const base = isWeak ? 1.1 : Math.min(2.2, Math.max(1.3, (d.weight || 1.2) * 0.85));
-          return (base * strokeScale) + 'px';
+      if (scaleChanged || focusChanged) {
+        const circles = nodeElements.select('circle.node-circle');
+        if (scaleChanged) {
+          circles.attr('r', d => getNodeWorldRadius(d, k));
+        }
+        circles.style('stroke-width', d => {
+          const idStr = String(d.id);
+          const isFocus = (selectedNodeId !== null && idStr === String(selectedNodeId)) ||
+                          (hoveredNodeId !== null && idStr === String(hoveredNodeId));
+          const baseWidth = isFocus ? 3.2 : (d.is_hub ? 2.2 : 1.6);
+          return (baseWidth * strokeScale) + 'px';
         });
       }
-      if (svg) {
-        const markerSize = clampVal(8.5 * strokeScale, 4.5, 13.5);
-        svg.selectAll('defs marker')
-          .attr('markerWidth', markerSize)
-          .attr('markerHeight', markerSize);
-      }
-      updateLinkPaths();
 
+      if (scaleChanged) {
+        if (linkElements) {
+          linkElements.style('stroke-width', d => {
+            const base = isWeakLink(d) ? 1.1 : Math.min(2.2, Math.max(1.3, (d.weight || 1.2) * 0.85));
+            return (base * strokeScale) + 'px';
+          });
+        }
+        if (svg) {
+          const markerSize = clampVal(8.5 * strokeScale, 4.5, 13.5);
+          svg.selectAll('defs marker')
+            .attr('markerWidth', markerSize)
+            .attr('markerHeight', markerSize);
+        }
+      }
+
+      const pathK = Math.max(currentZoomTransform.k || 1, 0.1);
+      if (linkPathsScale !== pathK) {
+        updateLinkPaths();
+      }
+      lastScaleApplied = k;
+      lastFocusKey = focusKey;
+    }
+
+    function layoutClusterTitles(k, tx, ty, viewW, strokeScale, occupiedGrid) {
+      if (!gClusters) return;
       const clusterLabelScreenFont = clampVal(9.2 + (k - 0.5) * 1.4, 8.8, 11.2);
       const clusterLabelWorldFont = clusterLabelScreenFont / k;
       const clusterTitleOpacity = k > 2.35 ? 0.25 : 0.86;
-      const clusterTitleBoxes = [];
 
-      if (gClusters) {
-        gClusters.selectAll('g.cluster-zone').each(function(d) {
-          const isDimmed = d3.select(this).classed('dimmed');
-          const offsetWorld = 12 / k;
-          const estW = String(d.name || '').length * clusterLabelScreenFont * 0.62 + 8;
-          const estH = clusterLabelScreenFont + 6;
-
-          let sx = d.cx * k + tx;
-          if (k <= 1.15) {
-            sx = clampVal(sx, estW / 2 + 12, viewW - estW / 2 - 12);
-          }
-          const lx = (sx - tx) / k;
-          const ly = d.placeAbove
-            ? (d.hullMinY - offsetWorld)
-            : (d.hullMaxY + offsetWorld + clusterLabelWorldFont * 0.85);
-
-          d3.select(this).select('path.cluster-hull')
-            .style('stroke-width', (1.25 * strokeScale) + 'px');
-
-          d3.select(this).select('text.cluster-title')
-            .attr('x', lx)
-            .attr('y', ly)
-            .attr('text-anchor', 'middle')
-            .style('font-size', clusterLabelWorldFont + 'px')
-            .style('opacity', isDimmed ? 0.08 : clusterTitleOpacity);
-
-          if (!isDimmed && clusterTitleOpacity > 0.3) {
-            const sy = ly * k + ty;
-            clusterTitleBoxes.push({
-              x1: sx - estW / 2,
-              y1: sy - estH + 2,
-              x2: sx + estW / 2,
-              y2: sy + 4
-            });
-          }
-        });
-      }
-
-      const screenFont = clampVal(9.5 + (k - 0.5) * 2.4, 9.5, 13.5);
-      const haloWorldWidth = 3.6 / k;
-
-      const focusId = hoveredNodeId !== null ? String(hoveredNodeId) : (selectedNodeId !== null ? String(selectedNodeId) : null);
-      const focusNeighbors = focusId ? getNeighborIdSet(focusId) : new Set();
-
-      let gSumX = 0, gSumY = 0, gCount = 0;
-      rawNodes.forEach(n => {
-        if (n.x !== undefined && n.y !== undefined) {
-          gSumX += n.x;
-          gSumY += n.y;
-          gCount++;
-        }
-      });
-      const graphMidX = gCount > 0 ? gSumX / gCount : 0;
-      const graphMidY = gCount > 0 ? gSumY / gCount : 0;
-
-      const occupiedRects = [...clusterTitleBoxes];
-      const nodeScreenMeta = new Map();
-
-      nodeElements.each(function(d) {
+      gClusters.selectAll('g.cluster-zone').each(function(d) {
         const isDimmed = d3.select(this).classed('dimmed');
-        const sx = (d.x || 0) * k + tx;
-        const sy = (d.y || 0) * k + ty;
-        const rScreen = getNodeWorldRadius(d, k) * k;
-        nodeScreenMeta.set(String(d.id), { sx, sy, rScreen, isDimmed });
-        if (!isDimmed) {
-          const pad = 4;
-          occupiedRects.push({
-            x1: sx - rScreen - pad,
-            y1: sy - rScreen - pad,
-            x2: sx + rScreen + pad,
-            y2: sy + rScreen + pad
+        const offsetWorld = 12 / k;
+        const estW = String(d.name || '').length * clusterLabelScreenFont * 0.62 + 8;
+        const estH = clusterLabelScreenFont + 6;
+
+        let sx = d.cx * k + tx;
+        if (k <= 1.15) {
+          sx = clampVal(sx, estW / 2 + 12, viewW - estW / 2 - 12);
+        }
+        const lx = (sx - tx) / k;
+        const ly = d.placeAbove
+          ? (d.hullMinY - offsetWorld)
+          : (d.hullMaxY + offsetWorld + clusterLabelWorldFont * 0.85);
+
+        d3.select(this).select('path.cluster-hull')
+          .style('stroke-width', (1.25 * strokeScale) + 'px');
+
+        d3.select(this).select('text.cluster-title')
+          .attr('x', lx)
+          .attr('y', ly)
+          .attr('text-anchor', 'middle')
+          .style('font-size', clusterLabelWorldFont + 'px')
+          .style('opacity', isDimmed ? 0.08 : clusterTitleOpacity);
+
+        if (!isDimmed && clusterTitleOpacity > 0.3) {
+          const sy = ly * k + ty;
+          occupiedGrid.add({
+            x1: sx - estW / 2,
+            y1: sy - estH + 2,
+            x2: sx + estW / 2,
+            y2: sy + 4
           });
         }
       });
+    }
 
-      function buildCandidates(meta, estW, estH, labelFontScreen) {
-        const gap = meta.rScreen + 6;
-        return {
-          below: {
-            anchor: 'middle',
-            x1: meta.sx - estW / 2, y1: meta.sy + gap,
-            x2: meta.sx + estW / 2, y2: meta.sy + gap + estH,
-            dx: 0, dy: (gap + labelFontScreen * 0.88) / k
-          },
-          above: {
-            anchor: 'middle',
-            x1: meta.sx - estW / 2, y1: meta.sy - gap - estH,
-            x2: meta.sx + estW / 2, y2: meta.sy - gap,
-            dx: 0, dy: -(gap + 4) / k
-          },
-          right: {
-            anchor: 'start',
-            x1: meta.sx + gap, y1: meta.sy - estH / 2,
-            x2: meta.sx + gap + estW, y2: meta.sy + estH / 2,
-            dx: gap / k, dy: (labelFontScreen * 0.34) / k
-          },
-          left: {
-            anchor: 'end',
-            x1: meta.sx - gap - estW, y1: meta.sy - estH / 2,
-            x2: meta.sx - gap, y2: meta.sy + estH / 2,
-            dx: -gap / k, dy: (labelFontScreen * 0.34) / k
+    function buildLabelCandidates(meta, estW, estH, labelFontScreen, k) {
+      const gap = meta.rScreen + 6;
+      return {
+        below: {
+          anchor: 'middle',
+          x1: meta.sx - estW / 2, y1: meta.sy + gap,
+          x2: meta.sx + estW / 2, y2: meta.sy + gap + estH,
+          dx: 0, dy: (gap + labelFontScreen * 0.88) / k
+        },
+        above: {
+          anchor: 'middle',
+          x1: meta.sx - estW / 2, y1: meta.sy - gap - estH,
+          x2: meta.sx + estW / 2, y2: meta.sy - gap,
+          dx: 0, dy: -(gap + 4) / k
+        },
+        right: {
+          anchor: 'start',
+          x1: meta.sx + gap, y1: meta.sy - estH / 2,
+          x2: meta.sx + gap + estW, y2: meta.sy + estH / 2,
+          dx: gap / k, dy: (labelFontScreen * 0.34) / k
+        },
+        left: {
+          anchor: 'end',
+          x1: meta.sx - gap - estW, y1: meta.sy - estH / 2,
+          x2: meta.sx - gap, y2: meta.sy + estH / 2,
+          dx: -gap / k, dy: (labelFontScreen * 0.34) / k
+        }
+      };
+    }
+
+    function findBestLabelCandidate(meta, text, labelFontScreen, order, k, viewW, viewH, occupiedGrid) {
+      const estW = text.length * labelFontScreen * 0.62 + 10;
+      const estH = labelFontScreen + 6;
+      const candidates = buildLabelCandidates(meta, estW, estH, labelFontScreen, k);
+      let chosen = null;
+      let fallbackInBounds = null;
+      let minOverlapChoice = null;
+      let minOverlapVal = Infinity;
+
+      for (const dir of order) {
+        const cand = candidates[dir];
+        const { collides, overlapSum } = occupiedGrid.measureOverlap(cand, false);
+        const inBounds = cand.x1 >= 6 && cand.x2 <= viewW - 6 && cand.y1 >= 6 && cand.y2 <= viewH - 6;
+        if (!collides) {
+          if (inBounds) {
+            chosen = cand;
+            break;
           }
-        };
+          if (!fallbackInBounds) fallbackInBounds = cand;
+        }
+        if (overlapSum < minOverlapVal) {
+          minOverlapVal = overlapSum;
+          minOverlapChoice = cand;
+        }
       }
+      return {
+        chosen: chosen || fallbackInBounds,
+        minOverlapChoice: minOverlapChoice || candidates[order[0]],
+        estW,
+        estH
+      };
+    }
 
-      function findBestCandidate(meta, text, labelFontScreen, order) {
-        const estW = text.length * labelFontScreen * 0.62 + 10;
-        const estH = labelFontScreen + 6;
-        const candidates = buildCandidates(meta, estW, estH, labelFontScreen);
-        let chosen = null;
-        let fallbackInBounds = null;
-        let minOverlapChoice = null;
-        let minOverlapVal = Infinity;
-
-        for (const dir of order) {
-          const cand = candidates[dir];
-          let overlapSum = 0;
-          let collides = false;
-          for (let i = 0; i < occupiedRects.length; i++) {
-            if (rectsOverlap(cand, occupiedRects[i])) {
-              collides = true;
-              overlapSum += rectOverlapArea(cand, occupiedRects[i]);
-            }
-          }
-          const inBounds = cand.x1 >= 6 && cand.x2 <= viewW - 6 && cand.y1 >= 6 && cand.y2 <= viewH - 6;
-          if (!collides) {
-            if (inBounds) {
-              chosen = cand;
-              break;
-            }
-            if (!fallbackInBounds) fallbackInBounds = cand;
-          }
-          if (overlapSum < minOverlapVal) {
-            minOverlapVal = overlapSum;
-            minOverlapChoice = cand;
-          }
-        }
-        return {
-          chosen: chosen || fallbackInBounds,
-          minOverlapChoice: minOverlapChoice || candidates[order[0]],
-          estW,
-          estH
-        };
-      }
-
-      const prioritized = [...rawNodes].sort((a, b) => getLabelPriority(b, focusId, focusNeighbors) - getLabelPriority(a, focusId, focusNeighbors));
-      const placements = new Map();
-
-      prioritized.forEach(d => {
-        const idStr = String(d.id);
-        const meta = nodeScreenMeta.get(idStr);
-        if (!meta) return;
-
-        const isPrimaryFocus = idStr === focusId;
-        const isNeighbor = focusNeighbors.has(idStr);
-        const isSearchHit = Boolean(activeSearchQuery) && !meta.isDimmed;
-
-        if (meta.isDimmed && !isPrimaryFocus) {
-          placements.set(idStr, { visible: false });
-          return;
-        }
-
-        if (activeLabelMode === 'hubs' && !d.is_hub && !isPrimaryFocus && !isNeighbor && !isSearchHit) {
-          placements.set(idStr, { visible: false });
-          return;
-        }
-
-        const rawName = String(d.name || '');
-        const labelFontScreen = isPrimaryFocus ? Math.min(screenFont + 1.2, 14.5) : screenFont;
-
-        const vx = (d.x || 0) - graphMidX;
-        const vy = (d.y || 0) - graphMidY;
-        let order;
-        if (Math.abs(vx) > Math.abs(vy) * 1.15) {
-          order = vx >= 0 ? ['right', 'below', 'above', 'left'] : ['left', 'below', 'above', 'right'];
-        } else {
-          order = vy >= 0 ? ['below', 'right', 'left', 'above'] : ['above', 'right', 'left', 'below'];
-        }
-
-        let finalText = rawName;
-        let result = findBestCandidate(meta, rawName, labelFontScreen, order);
-        const forceFull = isPrimaryFocus || isSearchHit || k >= 0.95;
-
-        if (!result.chosen && !forceFull && rawName.length > 18) {
-          const shortName = rawName.slice(0, 15) + '...';
-          const shortRes = findBestCandidate(meta, shortName, labelFontScreen, order);
-          if (shortRes.chosen || activeLabelMode === 'all') {
-            finalText = shortName;
-            result = shortRes;
-          }
-        }
-
-        const mustShow = isPrimaryFocus || activeLabelMode === 'all';
-        if (result.chosen || mustShow) {
-          const pick = result.chosen || result.minOverlapChoice;
-          occupiedRects.push({ x1: pick.x1, y1: pick.y1, x2: pick.x2, y2: pick.y2 });
-          placements.set(idStr, {
-            visible: true,
-            text: finalText,
-            anchor: pick.anchor,
-            dx: pick.dx,
-            dy: pick.dy,
-            fontWorld: labelFontScreen / k,
-            estWWorld: result.estW / k,
-            estHWorld: result.estH / k,
-            isPrimaryFocus,
-            isNeighbor
-          });
-        } else {
-          placements.set(idStr, { visible: false });
-        }
-      });
-
+    function applyNodeLabelPlacements(placements, k, haloWorldWidth) {
       nodeLabelElements.each(function(d) {
-        const idStr = String(d.id);
-        const p = placements.get(idStr);
+        const p = placements.get(String(d.id));
         const group = d3.select(this);
         const textEl = group.select('text.node-label-text');
         const bgEl = group.select('rect.node-label-bg');
@@ -2857,8 +2886,139 @@ class DashboardGenerator:
           bgEl.style('display', 'none');
         }
       });
+    }
 
-      renderActiveEdgeLabels(focusId, k, tx, ty, occupiedRects);
+    function updateSemanticZoom() {
+      if (!nodeElements || !nodeLabelElements) return;
+      const t = currentZoomTransform || (typeof d3 !== 'undefined' ? d3.zoomIdentity : { k: 1, x: 0, y: 0 });
+      const k = Math.max(t.k || 1, 0.08);
+      const tx = t.x || 0;
+      const ty = t.y || 0;
+
+      const container = document.getElementById('graph-container');
+      const viewW = container ? (container.clientWidth || 900) : 900;
+      const viewH = container ? (container.clientHeight || 660) : 660;
+
+      const zoomBadge = document.getElementById('graph-zoom-level');
+      if (zoomBadge) {
+        zoomBadge.textContent = Math.round(k * 100) + '%';
+      }
+
+      const strokeScale = 1 / Math.pow(k, 0.55);
+      const focusKey = `${selectedNodeId ?? ''}|${hoveredNodeId ?? ''}`;
+      updateGraphStrokeScales(k, strokeScale, focusKey);
+
+      const occupiedGrid = createSpatialRectGrid(64);
+      layoutClusterTitles(k, tx, ty, viewW, strokeScale, occupiedGrid);
+
+      const screenFont = clampVal(9.5 + (k - 0.5) * 2.4, 9.5, 13.5);
+      const haloWorldWidth = 3.6 / k;
+
+      let focusId = null;
+      if (hoveredNodeId !== null) focusId = String(hoveredNodeId);
+      else if (selectedNodeId !== null) focusId = String(selectedNodeId);
+      const focusNeighbors = focusId ? getNeighborIdSet(focusId) : new Set();
+
+      let gSumX = 0, gSumY = 0, gCount = 0;
+      rawNodes.forEach(n => {
+        if (n.x !== undefined && n.y !== undefined) {
+          gSumX += n.x;
+          gSumY += n.y;
+          gCount++;
+        }
+      });
+      const graphMidX = gCount > 0 ? gSumX / gCount : 0;
+      const graphMidY = gCount > 0 ? gSumY / gCount : 0;
+
+      const nodeScreenMeta = new Map();
+      nodeElements.each(function(d) {
+        const isDimmed = d3.select(this).classed('dimmed');
+        const sx = (d.x || 0) * k + tx;
+        const sy = (d.y || 0) * k + ty;
+        const rScreen = getNodeWorldRadius(d, k) * k;
+        nodeScreenMeta.set(String(d.id), { sx, sy, rScreen, isDimmed });
+        if (!isDimmed) {
+          const pad = 4;
+          occupiedGrid.add({
+            x1: sx - rScreen - pad,
+            y1: sy - rScreen - pad,
+            x2: sx + rScreen + pad,
+            y2: sy + rScreen + pad
+          });
+        }
+      });
+
+      const prioritized = rawNodes
+        .map(d => ({ d, priority: getLabelPriority(d, focusId, focusNeighbors) }))
+        .sort((a, b) => b.priority - a.priority);
+      const placements = new Map();
+
+      prioritized.forEach(({ d }) => {
+        const idStr = String(d.id);
+        const meta = nodeScreenMeta.get(idStr);
+        if (!meta) return;
+
+        const isPrimaryFocus = idStr === focusId;
+        const isNeighbor = focusNeighbors.has(idStr);
+        const isSearchHit = Boolean(activeSearchQuery) && !meta.isDimmed;
+
+        if (meta.isDimmed && !isPrimaryFocus) {
+          placements.set(idStr, { visible: false });
+          return;
+        }
+
+        if (activeLabelMode === 'hubs' && !d.is_hub && !isPrimaryFocus && !isNeighbor && !isSearchHit) {
+          placements.set(idStr, { visible: false });
+          return;
+        }
+
+        const rawName = String(d.name || '');
+        const labelFontScreen = isPrimaryFocus ? Math.min(screenFont + 1.2, 14.5) : screenFont;
+
+        const vx = (d.x || 0) - graphMidX;
+        const vy = (d.y || 0) - graphMidY;
+        let order;
+        if (Math.abs(vx) > Math.abs(vy) * 1.15) {
+          order = vx >= 0 ? ['right', 'below', 'above', 'left'] : ['left', 'below', 'above', 'right'];
+        } else {
+          order = vy >= 0 ? ['below', 'right', 'left', 'above'] : ['above', 'right', 'left', 'below'];
+        }
+
+        let finalText = rawName;
+        let result = findBestLabelCandidate(meta, rawName, labelFontScreen, order, k, viewW, viewH, occupiedGrid);
+        const forceFull = isPrimaryFocus || isSearchHit || k >= 0.95;
+
+        if (!result.chosen && !forceFull && rawName.length > 18) {
+          const shortName = rawName.slice(0, 15) + '...';
+          const shortRes = findBestLabelCandidate(meta, shortName, labelFontScreen, order, k, viewW, viewH, occupiedGrid);
+          if (shortRes.chosen || activeLabelMode === 'all') {
+            finalText = shortName;
+            result = shortRes;
+          }
+        }
+
+        const mustShow = isPrimaryFocus || activeLabelMode === 'all';
+        if (result.chosen || mustShow) {
+          const pick = result.chosen || result.minOverlapChoice;
+          occupiedGrid.add({ x1: pick.x1, y1: pick.y1, x2: pick.x2, y2: pick.y2 });
+          placements.set(idStr, {
+            visible: true,
+            text: finalText,
+            anchor: pick.anchor,
+            dx: pick.dx,
+            dy: pick.dy,
+            fontWorld: labelFontScreen / k,
+            estWWorld: result.estW / k,
+            estHWorld: result.estH / k,
+            isPrimaryFocus
+          });
+        } else {
+          placements.set(idStr, { visible: false });
+        }
+      });
+
+      applyNodeLabelPlacements(placements, k, haloWorldWidth);
+      renderActiveEdgeLabels(focusId, k, tx, ty, occupiedGrid);
     }
 
     function getLabelPriority(d, focusId, focusNeighbors) {
@@ -2872,32 +3032,21 @@ class DashboardGenerator:
     }
 
     function getNeighborIdSet(targetIdStr) {
-      const set = new Set();
-      (rawLinks || []).forEach(l => {
-        const sId = String(l.source.id !== undefined ? l.source.id : l.source);
-        const tId = String(l.target.id !== undefined ? l.target.id : l.target);
-        if (sId === targetIdStr) set.add(tId);
-        else if (tId === targetIdStr) set.add(sId);
-      });
-      return set;
+      const cached = neighborsById.get(String(targetIdStr));
+      return cached ? new Set(cached) : new Set();
     }
 
-    function renderActiveEdgeLabels(focusId, k, tx, ty, occupiedRects) {
+    function renderActiveEdgeLabels(focusId, k, tx, ty, occupiedGrid) {
       if (!gEdgeLabels) return;
       if (!focusId) {
         gEdgeLabels.selectAll('*').remove();
         return;
       }
 
-      const candidateLinks = (rawLinks || []).filter(l => {
-        const sId = String(l.source.id !== undefined ? l.source.id : l.source);
-        const tId = String(l.target.id !== undefined ? l.target.id : l.target);
-        if (sId !== focusId && tId !== focusId) return false;
-        if (activeEdgeFilter === 'depends_on' && l.type !== 'depends_on') return false;
-        if (activeEdgeFilter === 'cross_cluster' && !l.is_cross_cluster) return false;
-        if (activeEdgeFilter === 'shares_tech' && l.type !== 'shares_tech') return false;
-        return l._midX !== undefined && l._midY !== undefined;
-      }).sort((a, b) => {
+      const focusLinks = (linksByNodeId.get(focusId) || { all: [] }).all;
+      const candidateLinks = focusLinks.filter(l => (
+        matchesEdgeFilter(l) && l._midX !== undefined && l._midY !== undefined
+      )).sort((a, b) => {
         const aArch = a.type === 'depends_on' ? 1 : 0;
         const bArch = b.type === 'depends_on' ? 1 : 0;
         if (aArch !== bArch) return bArch - aArch;
@@ -2906,7 +3055,6 @@ class DashboardGenerator:
 
       const edgeFontScreen = clampVal(8.5 + (k - 0.5) * 1.5, 8.5, 11);
       const edgeFontWorld = edgeFontScreen / k;
-      const edgeOccupied = (occupiedRects || []).slice();
       const placedEdges = [];
       const tCandidates = [0.5, 0.36, 0.64];
 
@@ -2937,23 +3085,16 @@ class DashboardGenerator:
             x2: sx + wScreen / 2 + 2,
             y2: sy + hScreen / 2 + 2
           };
-          let collides = false;
-          for (let i = 0; i < edgeOccupied.length; i++) {
-            if (rectsOverlap(rect, edgeOccupied[i])) {
-              collides = true;
-              break;
-            }
-          }
-          if (!collides) {
+          if (!occupiedGrid.measureOverlap(rect, true).collides) {
             chosenPos = { wx, wy, rect };
             break;
           }
         }
 
         if (chosenPos) {
-          edgeOccupied.push(chosenPos.rect);
+          occupiedGrid.add(chosenPos.rect);
           placedEdges.push({
-            key: `${l.source.id || l.source}-${l.target.id || l.target}-${l.type}`,
+            key: `${getEndpointId(l.source)}-${getEndpointId(l.target)}-${l.type}`,
             text,
             wx: chosenPos.wx,
             wy: chosenPos.wy,
@@ -2999,36 +3140,36 @@ class DashboardGenerator:
       const selectIdStr = selectedNodeId !== null ? String(selectedNodeId) : null;
       const spotlightId = hoverIdStr;
       const spotlightNeighbors = spotlightId ? getNeighborIdSet(spotlightId) : null;
+      const dimmedNodeIds = new Set();
 
       nodeElements
         .classed('active', d => selectIdStr !== null && String(d.id) === selectIdStr)
         .classed('hovered', d => hoverIdStr !== null && String(d.id) === hoverIdStr)
         .classed('dimmed', d => {
           const idStr = String(d.id);
+          let isDimmed = false;
           if (spotlightId) {
-            return idStr !== spotlightId && !spotlightNeighbors.has(idStr);
-          }
-          if (activeMatrixPair) {
-            return d.cluster_id !== activeMatrixPair.src && d.cluster_id !== activeMatrixPair.tgt;
-          }
-          if (activeClusterFilter !== 'all' && d.cluster_id !== activeClusterFilter) {
-            return true;
-          }
-          if (activeSearchQuery) {
+            isDimmed = idStr !== spotlightId && !spotlightNeighbors.has(idStr);
+          } else if (activeMatrixPair) {
+            isDimmed = d.cluster_id !== activeMatrixPair.src && d.cluster_id !== activeMatrixPair.tgt;
+          } else if (activeClusterFilter !== 'all' && d.cluster_id !== activeClusterFilter) {
+            isDimmed = true;
+          } else if (activeSearchQuery) {
             const match = (d.name || '').toLowerCase().includes(activeSearchQuery) ||
               (d.description || '').toLowerCase().includes(activeSearchQuery) ||
               (d.primary_language || '').toLowerCase().includes(activeSearchQuery) ||
               (d.topics || []).some(t => String(t).toLowerCase().includes(activeSearchQuery)) ||
               (d.tech_stack || []).some(t => String(t).toLowerCase().includes(activeSearchQuery));
-            if (!match) return true;
+            if (!match) isDimmed = true;
           }
-          return false;
+          if (isDimmed) dimmedNodeIds.add(idStr);
+          return isDimmed;
         });
 
       const activeFocusId = hoverIdStr || selectIdStr;
       linkElements.each(function(l) {
-        const sId = String(l.source.id !== undefined ? l.source.id : l.source);
-        const tId = String(l.target.id !== undefined ? l.target.id : l.target);
+        const sId = getEndpointId(l.source);
+        const tId = getEndpointId(l.target);
         const srcCluster = l.source.cluster_id || l.source_cluster;
         const tgtCluster = l.target.cluster_id || l.target_cluster;
 
@@ -3045,16 +3186,12 @@ class DashboardGenerator:
           if (activeClusterFilter !== 'all' && srcCluster !== activeClusterFilter && tgtCluster !== activeClusterFilter) {
             dimmed = true;
           }
-          if (activeSearchQuery) {
-            const srcElDimmed = nodeElements.filter(n => String(n.id) === sId).classed('dimmed');
-            const tgtElDimmed = nodeElements.filter(n => String(n.id) === tId).classed('dimmed');
-            if (srcElDimmed && tgtElDimmed) dimmed = true;
+          if (activeSearchQuery && dimmedNodeIds.has(sId) && dimmedNodeIds.has(tId)) {
+            dimmed = true;
           }
         }
 
-        if (activeEdgeFilter === 'depends_on' && l.type !== 'depends_on') dimmed = true;
-        if (activeEdgeFilter === 'cross_cluster' && !l.is_cross_cluster) dimmed = true;
-        if (activeEdgeFilter === 'shares_tech' && l.type !== 'shares_tech') dimmed = true;
+        if (!matchesEdgeFilter(l)) dimmed = true;
 
         const isHighlighted = connectedToFocus && !dimmed;
         d3.select(this)
@@ -3196,10 +3333,6 @@ class DashboardGenerator:
       positionTooltip(event);
     }
 
-    function handleNodeMouseMove(event) {
-      positionTooltip(event);
-    }
-
     function handleNodeMouseOut() {
       hoveredNodeId = null;
       refreshGraphHighlights();
@@ -3207,9 +3340,27 @@ class DashboardGenerator:
       if (tooltip) tooltip.style.display = 'none';
     }
 
+    function findGraphNode(nodeId) {
+      return nodeById.get(String(nodeId)) || nodeByName.get(nodeId) || null;
+    }
+
+    function renderSidebarLinks(links, endpointKey, prefix, colorVar, emptyText) {
+      if (links.length === 0) {
+        return `<div style="font-size: 0.78rem; color: var(--text-dim);">${emptyText}</div>`;
+      }
+      return links.map(l => {
+        const ep = l[endpointKey];
+        const name = (ep && ep.name) ? ep.name : ep;
+        const id = getEndpointId(ep);
+        return `<button type="button" class="sidebar-link-btn" data-focus-node="${escapeHtml(id)}">
+          <span style="color: var(${colorVar}); font-weight: 600;">${prefix} ${escapeHtml(name)}</span>
+          <span style="color: var(--text-dim); font-size: 0.74rem;">${escapeHtml(l.label || l.type || '')}</span>
+        </button>`;
+      }).join('');
+    }
+
     function selectNode(nodeId) {
-      selectedNodeId = nodeId;
-      const node = (rawNodes || []).find(n => String(n.id) === String(nodeId) || n.name === nodeId);
+      const node = findGraphNode(nodeId);
       if (!node) return;
 
       const targetActualId = node.id;
@@ -3219,30 +3370,12 @@ class DashboardGenerator:
       const sidebar = document.getElementById('graph-sidebar');
       if (!sidebar) return;
 
-      const incoming = (rawLinks || []).filter(l => String(l.target.id !== undefined ? l.target.id : l.target) === String(targetActualId));
-      const outgoing = (rawLinks || []).filter(l => String(l.source.id !== undefined ? l.source.id : l.source) === String(targetActualId));
+      const bucket = linksByNodeId.get(String(targetActualId)) || { in: [], out: [] };
+      const incoming = bucket.in;
+      const outgoing = bucket.out;
 
-      const outgoingHtml = outgoing.length === 0
-        ? '<div style="font-size: 0.78rem; color: var(--text-dim);">No outgoing dependencies</div>'
-        : outgoing.map(l => {
-            const targetName = (l.target && l.target.name) ? l.target.name : l.target;
-            const targetId = (l.target && l.target.id !== undefined) ? l.target.id : l.target;
-            return `<button type="button" class="sidebar-link-btn" data-focus-node="${escapeHtml(String(targetId))}">
-              <span style="color: var(--primary-text); font-weight: 600;">-> ${escapeHtml(targetName)}</span>
-              <span style="color: var(--text-dim); font-size: 0.74rem;">${escapeHtml(l.label || l.type || '')}</span>
-            </button>`;
-          }).join('');
-
-      const incomingHtml = incoming.length === 0
-        ? '<div style="font-size: 0.78rem; color: var(--text-dim);">No incoming consumers</div>'
-        : incoming.map(l => {
-            const srcName = (l.source && l.source.name) ? l.source.name : l.source;
-            const srcId = (l.source && l.source.id !== undefined) ? l.source.id : l.source;
-            return `<button type="button" class="sidebar-link-btn" data-focus-node="${escapeHtml(String(srcId))}">
-              <span style="color: var(--accent-text); font-weight: 600;"><- ${escapeHtml(srcName)}</span>
-              <span style="color: var(--text-dim); font-size: 0.74rem;">${escapeHtml(l.label || l.type || '')}</span>
-            </button>`;
-          }).join('');
+      const outgoingHtml = renderSidebarLinks(outgoing, 'target', '->', '--primary-text', 'No outgoing dependencies');
+      const incomingHtml = renderSidebarLinks(incoming, 'source', '<-', '--accent-text', 'No incoming consumers');
 
       const safeUrl = sanitizeUrl(node.html_url);
       const repoLinkHtml = safeUrl !== '#'
@@ -3302,7 +3435,7 @@ class DashboardGenerator:
     function focusNodeOnGraph(nodeId) {
       switchTab('tab-graph');
       selectNode(nodeId);
-      const node = (rawNodes || []).find(n => String(n.id) === String(nodeId) || n.name === nodeId);
+      const node = findGraphNode(nodeId);
       if (node && node.x !== undefined && node.y !== undefined && svg && d3Zoom) {
         const container = document.getElementById('graph-container');
         const width = container.clientWidth || 900;
@@ -3344,163 +3477,135 @@ class DashboardGenerator:
       }
     }
 
-    function executeMatcherQuery() {
-      const queryEl = document.getElementById('matcher-query-input');
-      const query = (queryEl ? queryEl.value : '').trim();
-      const area = document.getElementById('matcher-result-area');
-      if (!area) return;
+    function scoreRepoForQuery(repo, queryLower, searchTerms, termRegexMap) {
+      let score = 0.0;
+      const reasons = [];
+      let matchedSpecific = 0;
 
-      if (!query) {
-        showToast('Please type a program or capability query.');
-        return;
+      const name = (repo.name || '').toLowerCase();
+      const desc = (repo.description || '').toLowerCase();
+      const readme = (repo.readme_summary || '').toLowerCase();
+      const lang = (repo.primary_language || '').toLowerCase();
+      const topics = new Set((repo.topics || []).map(t => String(t).toLowerCase()));
+      const tech = new Set((repo.tech_stack || []).map(t => String(t).toLowerCase()));
+      const cluster = (repo.cluster_name || '').toLowerCase();
+
+      if (queryLower.length > 5 && (desc.includes(queryLower) || name.includes(queryLower))) {
+        score += 8.0;
+        reasons.push('Exact phrase match in repository description or title');
       }
 
-      const rawTokens = (query.toLowerCase().match(/[a-z0-9][a-z0-9_\-\.\+#]*/g) || [])
-        .map(t => t.replace(/[.-]+$/, ''));
-      const searchTerms = rawTokens.filter(t => t && !STOP_WORDS.has(t) && t.length > 1);
-      const specificTerms = searchTerms.filter(t => !GENERIC_TERMS.has(t));
+      const nameParts = new Set([...name.split('-'), ...name.split('_'), name]);
 
-      const repos = KB_DATA.repositories || [];
-      const scored = [];
+      searchTerms.forEach(term => {
+        const isGen = GENERIC_TERMS.has(term);
+        const synonyms = SYNONYMS[term] || [];
+        let matched = false;
 
-      repos.forEach(repo => {
-        let score = 0.0;
-        const reasons = [];
-        let matchedSpecific = 0;
-
-        const name = (repo.name || '').toLowerCase();
-        const desc = (repo.description || '').toLowerCase();
-        const readme = (repo.readme_summary || '').toLowerCase();
-        const lang = (repo.primary_language || '').toLowerCase();
-        const topics = (repo.topics || []).map(t => String(t).toLowerCase());
-        const tech = (repo.tech_stack || []).map(t => String(t).toLowerCase());
-        const cluster = (repo.cluster_name || '').toLowerCase();
-
-        if (query.length > 5 && (desc.includes(query.toLowerCase()) || name.includes(query.toLowerCase()))) {
-          score += 8.0;
-          reasons.push('Exact phrase match in repository description or title');
-        }
-
-        const nameParts = new Set([...name.split('-'), ...name.split('_'), name]);
-
-        searchTerms.forEach(term => {
-          const isGen = GENERIC_TERMS.has(term);
-          const synonyms = SYNONYMS[term] || [];
-          let matched = false;
-
-          if (nameParts.has(term)) {
-            score += isGen ? 2.0 : 6.0;
-            reasons.push(`Repository name includes '${term}'`);
-            matched = true;
-          } else {
-            const nameSyn = synonyms.find(syn => nameParts.has(syn));
-            if (nameSyn) {
-              score += isGen ? 1.5 : 5.0;
-              reasons.push(`Repository name matches '${nameSyn}' (related to '${term}')`);
-              matched = true;
-            } else if (term.length >= 3 && name.includes(term)) {
-              score += isGen ? 1.0 : 3.5;
-              reasons.push(`Repository name contains '${term}'`);
-              matched = true;
-            }
-          }
-
-          if (topics.includes(term)) {
+        if (nameParts.has(term)) {
+          score += isGen ? 2.0 : 6.0;
+          reasons.push(`Repository name includes '${term}'`);
+          matched = true;
+        } else {
+          const nameSyn = synonyms.find(syn => nameParts.has(syn));
+          if (nameSyn) {
             score += isGen ? 1.5 : 5.0;
-            reasons.push(`Topic tag matches '${term}'`);
+            reasons.push(`Repository name matches '${nameSyn}' (related to '${term}')`);
             matched = true;
-          } else {
-            const topicSyn = synonyms.find(syn => topics.includes(syn));
-            if (topicSyn) {
-              score += isGen ? 1.0 : 4.0;
-              reasons.push(`Topic tag matches '${topicSyn}' (related to '${term}')`);
-              matched = true;
-            }
-          }
-
-          if (tech.includes(term)) {
-            score += isGen ? 1.5 : 4.0;
-            reasons.push(`Tech stack includes '${term}'`);
-            matched = true;
-          } else {
-            const techSyn = synonyms.find(syn => tech.includes(syn));
-            if (techSyn) {
-              score += isGen ? 1.0 : 3.5;
-              reasons.push(`Tech stack includes '${techSyn}' (related to '${term}')`);
-              matched = true;
-            }
-          }
-
-          if (term === lang) {
-            score += 4.0;
-            reasons.push(`Primary language is '${term}'`);
-            matched = true;
-          }
-
-          if (wordMatch(term, desc)) {
+          } else if (term.length >= 3 && name.includes(term)) {
             score += isGen ? 1.0 : 3.5;
-            reasons.push(`Description mentions '${term}'`);
-            matched = true;
-          } else {
-            const descSyn = synonyms.find(syn => wordMatch(syn, desc));
-            if (descSyn) {
-              score += isGen ? 0.5 : 2.5;
-              reasons.push(`Description mentions '${descSyn}' (related to '${term}')`);
-              matched = true;
-            }
-          }
-
-          if (wordMatch(term, readme)) {
-            score += isGen ? 0.5 : 2.0;
-            reasons.push(`Readme mentions '${term}'`);
+            reasons.push(`Repository name contains '${term}'`);
             matched = true;
           }
-
-          if (wordMatch(term, cluster)) {
-            score += isGen ? 0.5 : 2.0;
-            reasons.push(`Belongs to domain '${term}'`);
-            matched = true;
-          }
-
-          if (matched && !isGen) matchedSpecific++;
-        });
-
-        if (score > 0) {
-          scored.push({ repo, score, reasons: Array.from(new Set(reasons)), matchedSpecific });
         }
+
+        if (topics.has(term)) {
+          score += isGen ? 1.5 : 5.0;
+          reasons.push(`Topic tag matches '${term}'`);
+          matched = true;
+        } else {
+          const topicSyn = synonyms.find(syn => topics.has(syn));
+          if (topicSyn) {
+            score += isGen ? 1.0 : 4.0;
+            reasons.push(`Topic tag matches '${topicSyn}' (related to '${term}')`);
+            matched = true;
+          }
+        }
+
+        if (tech.has(term)) {
+          score += isGen ? 1.5 : 4.0;
+          reasons.push(`Tech stack includes '${term}'`);
+          matched = true;
+        } else {
+          const techSyn = synonyms.find(syn => tech.has(syn));
+          if (techSyn) {
+            score += isGen ? 1.0 : 3.5;
+            reasons.push(`Tech stack includes '${techSyn}' (related to '${term}')`);
+            matched = true;
+          }
+        }
+
+        if (term === lang) {
+          score += 4.0;
+          reasons.push(`Primary language is '${term}'`);
+          matched = true;
+        }
+
+        const termRe = termRegexMap.get(term);
+        if (desc && termRe.test(desc)) {
+          score += isGen ? 1.0 : 3.5;
+          reasons.push(`Description mentions '${term}'`);
+          matched = true;
+        } else if (desc) {
+          const descSyn = synonyms.find(syn => termRegexMap.get(syn).test(desc));
+          if (descSyn) {
+            score += isGen ? 0.5 : 2.5;
+            reasons.push(`Description mentions '${descSyn}' (related to '${term}')`);
+            matched = true;
+          }
+        }
+
+        if (readme && termRe.test(readme)) {
+          score += isGen ? 0.5 : 2.0;
+          reasons.push(`Readme mentions '${term}'`);
+          matched = true;
+        }
+
+        if (cluster && termRe.test(cluster)) {
+          score += isGen ? 0.5 : 2.0;
+          reasons.push(`Belongs to domain '${term}'`);
+          matched = true;
+        }
+
+        if (matched && !isGen) matchedSpecific++;
       });
 
-      let finalResults = scored;
-      if (specificTerms.length > 0) {
-        finalResults = scored.filter(s => s.matchedSpecific > 0);
-      }
+      if (score <= 0) return null;
+      return { repo, score, reasons: Array.from(new Set(reasons)), matchedSpecific };
+    }
 
-      finalResults.sort((a, b) => b.score - a.score);
-
-      if (finalResults.length === 0 || finalResults[0].score < 3.5) {
-        const domainNames = (KB_DATA.clusters || [])
-          .map(c => (c && typeof c.name === 'string' ? c.name.trim() : ''))
-          .filter(Boolean)
-          .join(', ');
-        area.innerHTML = `
-          <div class="matcher-no-match">
-            <div style="font-weight: 700; color: var(--danger-text); margin-bottom: 6px; font-size: 1rem;">[NO MATCH] No matching repository found</div>
-            <div style="font-size: 0.86rem; color: var(--text-main); line-height: 1.45;">
-              No repository in this organization can answer your need for <strong>"${escapeHtml(query)}"</strong>.<br/>
-              The scanned organization contains repositories across these domains: <em>${escapeHtml(domainNames || 'None')}</em>.
-            </div>
+    function renderMatcherNoMatch(query) {
+      const domainNames = (KB_DATA.clusters || [])
+        .map(c => (c && typeof c.name === 'string' ? c.name.trim() : ''))
+        .filter(Boolean)
+        .join(', ');
+      return `
+        <div class="matcher-no-match">
+          <div style="font-weight: 700; color: var(--danger-text); margin-bottom: 6px; font-size: 1rem;">[NO MATCH] No matching repository found</div>
+          <div style="font-size: 0.86rem; color: var(--text-main); line-height: 1.45;">
+            No repository in this organization can answer your need for <strong>"${escapeHtml(query)}"</strong>.<br/>
+            The scanned organization contains repositories across these domains: <em>${escapeHtml(domainNames || 'None')}</em>.
           </div>
-        `;
-        return;
-      }
+        </div>
+      `;
+    }
 
-      const best = finalResults[0];
+    function renderMatcherResultCard(best, alternatives) {
       const isHigh = best.score >= 6.0;
       const confidence = isHigh ? '[HIGH] High Confidence' : '[MODERATE] Moderate Confidence';
       const badgeClass = isHigh ? 'badge-high' : 'badge-moderate';
-      const alternatives = finalResults.slice(1, 4);
 
-      area.innerHTML = `
+      return `
         <div class="matcher-result-card">
           <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 8px;">
             <div>
@@ -3549,6 +3654,52 @@ class DashboardGenerator:
       `;
     }
 
+    function executeMatcherQuery() {
+      const queryEl = document.getElementById('matcher-query-input');
+      const query = (queryEl ? queryEl.value : '').trim();
+      const area = document.getElementById('matcher-result-area');
+      if (!area) return;
+
+      if (!query) {
+        showToast('Please type a program or capability query.');
+        return;
+      }
+
+      const queryLower = query.toLowerCase();
+      const rawTokens = (queryLower.match(/[a-z0-9][a-z0-9_\-\.\+#]*/g) || [])
+        .map(t => t.replace(/[.-]+$/, ''));
+      const searchTerms = rawTokens.filter(t => t && !STOP_WORDS.has(t) && t.length > 1);
+      const specificTerms = searchTerms.filter(t => !GENERIC_TERMS.has(t));
+
+      const termRegexMap = new Map();
+      searchTerms.forEach(term => {
+        if (!termRegexMap.has(term)) termRegexMap.set(term, compileWordRegex(term));
+        (SYNONYMS[term] || []).forEach(syn => {
+          if (!termRegexMap.has(syn)) termRegexMap.set(syn, compileWordRegex(syn));
+        });
+      });
+
+      const repos = KB_DATA.repositories || [];
+      const scored = [];
+      repos.forEach(repo => {
+        const entry = scoreRepoForQuery(repo, queryLower, searchTerms, termRegexMap);
+        if (entry) scored.push(entry);
+      });
+
+      const finalResults = specificTerms.length > 0
+        ? scored.filter(s => s.matchedSpecific > 0)
+        : scored;
+
+      finalResults.sort((a, b) => b.score - a.score);
+
+      if (finalResults.length === 0 || finalResults[0].score < 3.5) {
+        area.innerHTML = renderMatcherNoMatch(query);
+        return;
+      }
+
+      area.innerHTML = renderMatcherResultCard(finalResults[0], finalResults.slice(1, 4));
+    }
+
     function onClusterFilterChange(clusterId) {
       activeClusterFilter = clusterId;
       activeMatrixPair = null;
@@ -3577,10 +3728,6 @@ class DashboardGenerator:
 
     function onGraphSearch(query) {
       activeSearchQuery = (query || '').trim().toLowerCase();
-      refreshGraphHighlights();
-    }
-
-    function applyGraphFilters() {
       refreshGraphHighlights();
     }
 
@@ -3741,26 +3888,24 @@ class DashboardGenerator:
         repoSortAsc = true;
       }
 
+      const sortDir = repoSortAsc ? 'ascending' : 'descending';
       table.querySelectorAll('thead th[aria-sort]').forEach((th, idx) => {
-        th.setAttribute('aria-sort', idx === colIndex ? (repoSortAsc ? 'ascending' : 'descending') : 'none');
+        th.setAttribute('aria-sort', idx === colIndex ? sortDir : 'none');
       });
 
       const isNumericCol = colIndex === 3 || colIndex === 4;
-      rows.sort((a, b) => {
-        const cellA = a.children[colIndex].textContent.trim();
-        const cellB = b.children[colIndex].textContent.trim();
-
-        if (isNumericCol) {
-          const numA = Number(cellA);
-          const numB = Number(cellB);
-          if (!Number.isNaN(numA) && !Number.isNaN(numB)) {
-            return repoSortAsc ? numA - numB : numB - numA;
-          }
+      const keyed = rows.map(row => {
+        const text = row.children[colIndex].textContent.trim();
+        return { row, text, num: isNumericCol ? Number(text) : NaN };
+      });
+      keyed.sort((a, b) => {
+        if (isNumericCol && !Number.isNaN(a.num) && !Number.isNaN(b.num)) {
+          return repoSortAsc ? a.num - b.num : b.num - a.num;
         }
-        return repoSortAsc ? cellA.localeCompare(cellB) : cellB.localeCompare(cellA);
+        return repoSortAsc ? a.text.localeCompare(b.text) : b.text.localeCompare(a.text);
       });
 
-      rows.forEach(r => tbody.appendChild(r));
+      keyed.forEach(({ row }) => tbody.appendChild(row));
     }
 
     /* Matrix */
@@ -3881,6 +4026,21 @@ class DashboardGenerator:
       }
     }
 
+    async function fetchOwnerRepos(encOwner) {
+      let res = await fetchWithTimeout(`https://api.github.com/orgs/${encOwner}/repos?per_page=100&sort=updated`);
+      let entity = 'org';
+      if (res.status === 404) {
+        res = await fetchWithTimeout(`https://api.github.com/users/${encOwner}/repos?per_page=100&sort=updated`);
+        entity = 'user';
+      }
+      if (res.status === 200) {
+        const rawRepos = await res.json();
+        if (!Array.isArray(rawRepos)) throw new Error('Unexpected API payload');
+        return { status: 200, entity, repos: rawRepos.slice(0, 100) };
+      }
+      return { status: res.status, entity, repos: null };
+    }
+
     async function scanAddressInput() {
       if (isScanning) {
         showToast('A GitHub scan is already in progress.');
@@ -3926,26 +4086,16 @@ class DashboardGenerator:
           return;
         }
 
-        const res = await fetchWithTimeout(`https://api.github.com/orgs/${encOwner}/repos?per_page=100&sort=updated`);
-        if (res.status === 200) {
-          const rawRepos = await res.json();
-          if (!Array.isArray(rawRepos)) throw new Error('Unexpected API payload');
-          processClientRepos(owner, input, rawRepos.slice(0, 100));
-          showToast(`Successfully loaded ${Math.min(rawRepos.length, 100)} repos from ${owner}!`);
-        } else if (res.status === 404) {
-          const userRes = await fetchWithTimeout(`https://api.github.com/users/${encOwner}/repos?per_page=100&sort=updated`);
-          if (userRes.status === 200) {
-            const rawRepos = await userRes.json();
-            if (!Array.isArray(rawRepos)) throw new Error('Unexpected API payload');
-            processClientRepos(owner, input, rawRepos.slice(0, 100));
-            showToast(`Loaded ${Math.min(rawRepos.length, 100)} repos from user ${owner}!`);
-          } else if (userRes.status === 404) {
-            showToast(`GitHub account '${owner}' not found (HTTP 404).`);
-          } else {
-            showToast(`GitHub API rate limit or error (HTTP ${userRes.status}).`);
-          }
+        const ownerRes = await fetchOwnerRepos(encOwner);
+        if (ownerRes.status === 200) {
+          processClientRepos(owner, input, ownerRes.repos);
+          const prefix = ownerRes.entity === 'user' ? 'Loaded' : 'Successfully loaded';
+          const fromLabel = ownerRes.entity === 'user' ? `user ${owner}` : owner;
+          showToast(`${prefix} ${ownerRes.repos.length} repos from ${fromLabel}!`);
+        } else if (ownerRes.status === 404) {
+          showToast(`GitHub account '${owner}' not found (HTTP 404).`);
         } else {
-          showToast(`GitHub API rate limit or error (HTTP ${res.status}).`);
+          showToast(`GitHub API rate limit or error (HTTP ${ownerRes.status}).`);
         }
       } catch (err) {
         showToast('Network, timeout, or CORS limitation. Use Python CLI or local preset.');
@@ -3955,33 +4105,12 @@ class DashboardGenerator:
       }
     }
 
-    function processClientRepos(owner, inputUrl, rawRepos, isOfflineFixture = false) {
-      const taxonomy = [
-        { id: "medical-healthcare", name: "Medical & Healthcare", description: "Clinical systems, electronic health records (EHR/EMR), patient care, FHIR, and telehealth.", color: "#0EA5E9", priority: 10, keywords: ["medical", "healthcare", "clinical", "patient", "health", "ehr", "emr", "fhir", "hl7", "dicom", "hospital", "telehealth", "hipaa", "diagnosis"] },
-        { id: "life-sciences-bio", name: "Life Sciences & Bioinformatics", description: "Genomics sequencing pipelines, DNA/RNA molecular biology, and clinical trials research.", color: "#14B8A6", priority: 10, keywords: ["genomics", "bioinformatics", "biology", "dna", "rna", "sequencing", "protein", "crispr", "pharma", "biotech", "molecular", "clinical-trials", "laboratory"] },
-        { id: "finance-billing", name: "Finance, Billing & Commerce", description: "Payment processing, subscription billing, invoices, accounting, and e-commerce checkout.", color: "#10B981", priority: 9, keywords: ["billing", "payment", "invoice", "subscription", "checkout", "finance", "banking", "accounting", "ecommerce", "ledger"] },
-        { id: "security-identity", name: "Security, Identity & Access", description: "Authentication, OAuth2/OIDC identity providers, token issuance, RBAC, and encryption.", color: "#EC4899", priority: 9, keywords: ["auth", "authentication", "oauth", "oauth2", "oidc", "identity", "security", "rbac", "jwt", "token", "encryption", "sso", "login"] },
-        { id: "data-ai-analytics", name: "Data Intelligence & AI/ML", description: "Machine learning models, inference engines, vector search, streaming pipelines, and analytics.", color: "#8B5CF6", priority: 8, keywords: ["ai", "ml", "analytics", "pipeline", "etl", "kafka", "flink", "warehouse", "embeddings", "rag", "llm", "model", "inference"] },
-        { id: "developer-tooling", name: "Developer Tooling & SDKs", description: "Client SDKs, CLI tools, API bindings, linters, code generators, and testing harnesses.", color: "#F59E0B", priority: 7, keywords: ["sdk", "cli", "client-library", "tooling", "generator", "plugin", "agent", "linter", "wrapper", "bindings"] },
-        { id: "infrastructure-devops", name: "Infrastructure & Cloud Operations", description: "Cloud infrastructure as code, Terraform, Kubernetes, Helm, Docker, and CI/CD.", color: "#EF4444", priority: 7, keywords: ["infra", "infrastructure", "terraform", "k8s", "kubernetes", "docker", "helm", "ci-cd", "cloud", "deploy"] },
-        { id: "core-platform", name: "Core Platform & Business Services", description: "Routing gateways, user profiles, tenancy, notification dispatchers, and domain services.", color: "#3B82F6", priority: 6, keywords: ["gateway", "proxy", "user-service", "tenancy", "notification", "dispatch", "engine", "router", "service"] },
-        { id: "frontend-applications", name: "User Applications & Web Portals", description: "Web portals, dashboards, customer interfaces, mobile apps, and interactive web apps.", color: "#06B6D4", priority: 6, keywords: ["portal", "app", "ui", "dashboard", "web", "frontend", "mobile", "console", "react", "vue"] },
-        { id: "utilities-libraries", name: "Utilities & Shared Libraries", description: "Shared common utilities, protocol buffer contracts, data schemas, and helper libraries.", color: "#64748B", priority: 5, keywords: ["utils", "utilities", "common", "shared", "core-lib", "proto", "contracts", "schemas", "helpers", "types"] },
-        { id: "documentation-specs", name: "Documentation & Specifications", description: "Architectural blueprints, technical guides, OpenAPI specs, and RFC standards.", color: "#475569", priority: 5, keywords: ["docs", "documentation", "spec", "specification", "rfc", "guide", "architecture", "standard", "wiki"] }
-      ];
-      const generalCluster = {
-        id: "general-utilities",
-        name: "General & Utilities",
-        description: "General purpose repositories and multi-disciplinary tools.",
-        color: "#64748B",
-        keywords: []
-      };
-
+    function classifyClientRepos(owner, rawRepos) {
       const validRawRepos = Array.isArray(rawRepos)
         ? rawRepos.filter(r => r && typeof r === 'object' && !Array.isArray(r))
         : [];
 
-      const repos = validRawRepos.map((r, i) => {
+      return validRawRepos.map((r, i) => {
         const topics = Array.isArray(r.topics)
           ? r.topics
               .slice(0, 100)
@@ -3998,14 +4127,17 @@ class DashboardGenerator:
         const nameTopicTokens = tokenizeForCluster(`${name} ${topics.join(' ')}`);
         const descTokens = tokenizeForCluster(rawDesc);
 
-        let bestCluster = generalCluster;
+        let bestCluster = GENERAL_CLUSTER;
         let bestScore = 0;
-        for (const tax of taxonomy) {
+        for (const tax of CLIENT_TAXONOMY) {
           let score = 0;
           const prio = tax.priority || 5;
           for (const kw of tax.keywords) {
             if (nameTopicTokens.has(kw)) score += (6.0 + prio * 0.5);
             if (descTokens.has(kw)) score += (2.0 + prio * 0.2);
+          }
+          if (Array.isArray(tax.languages) && tax.languages.includes(safeLang)) {
+            score += 1.5;
           }
           if (score > bestScore) {
             bestScore = score;
@@ -4031,9 +4163,11 @@ class DashboardGenerator:
           dependencies: []
         };
       });
+    }
 
+    function buildClientClusters(repos) {
       const clusterMap = {};
-      [...taxonomy, generalCluster].forEach(t => {
+      [...CLIENT_TAXONOMY, GENERAL_CLUSTER].forEach(t => {
         clusterMap[t.id] = {
           id: t.id,
           name: t.name,
@@ -4041,8 +4175,6 @@ class DashboardGenerator:
           color: t.color,
           repositories: [],
           total_stars: 0,
-          top_languages: [],
-          tech_stack: [],
           _langCounts: {},
           _techCounts: {}
         };
@@ -4058,31 +4190,29 @@ class DashboardGenerator:
         });
       });
 
-      const activeClusters = Object.values(clusterMap)
+      return Object.values(clusterMap)
         .filter(c => c.repositories.length > 0)
-        .map(c => {
-          const topLangs = Object.entries(c._langCounts)
+        .map(c => ({
+          id: c.id,
+          name: c.name,
+          description: c.description,
+          color: c.color,
+          repo_count: c.repositories.length,
+          repositories: c.repositories,
+          total_stars: c.total_stars,
+          top_languages: Object.entries(c._langCounts)
             .sort((a, b) => b[1] - a[1])
             .slice(0, 3)
-            .map(([lang]) => lang);
-          const topTech = Object.entries(c._techCounts)
+            .map(([lang]) => lang),
+          tech_stack: Object.entries(c._techCounts)
             .sort((a, b) => b[1] - a[1])
             .slice(0, 8)
-            .map(([tech]) => tech);
-          return {
-            id: c.id,
-            name: c.name,
-            description: c.description,
-            color: c.color,
-            repo_count: c.repositories.length,
-            repositories: c.repositories,
-            total_stars: c.total_stars,
-            top_languages: topLangs,
-            tech_stack: topTech
-          };
-        })
+            .map(([tech]) => tech)
+        }))
         .sort((a, b) => b.repo_count - a.repo_count);
+    }
 
+    function buildClientGraph(repos, activeClusters) {
       const nodes = repos.map(r => ({
         ...r,
         in_degree: 0,
@@ -4159,19 +4289,27 @@ class DashboardGenerator:
         }
       });
 
+      return {
+        nodes: nodes,
+        links: edges,
+        hub_repositories: nodes.filter(n => n.is_hub).map(n => n.name),
+        bridge_repositories: nodes.filter(n => n.is_bridge).map(n => n.name),
+        cross_cluster_count: edges.filter(e => e.is_cross_cluster).length,
+        intra_cluster_count: edges.filter(e => !e.is_cross_cluster).length,
+        connectivity_matrix: connectivityMatrix
+      };
+    }
+
+    function processClientRepos(owner, inputUrl, rawRepos, isOfflineFixture = false) {
+      const repos = classifyClientRepos(owner, rawRepos);
+      const activeClusters = buildClientClusters(repos);
+      const graph = buildClientGraph(repos, activeClusters);
+
       KB_DATA = {
         metadata: { owner: owner, input_url: inputUrl, is_offline_fixture: Boolean(isOfflineFixture) },
         clusters: activeClusters,
         repositories: repos,
-        graph: {
-          nodes: nodes,
-          links: edges,
-          hub_repositories: nodes.filter(n => n.is_hub).map(n => n.name),
-          bridge_repositories: nodes.filter(n => n.is_bridge).map(n => n.name),
-          cross_cluster_count: edges.filter(e => e.is_cross_cluster).length,
-          intra_cluster_count: edges.filter(e => !e.is_cross_cluster).length,
-          connectivity_matrix: connectivityMatrix
-        }
+        graph: graph
       };
 
       const targetDisplay = document.getElementById('active-target-display');
@@ -4181,33 +4319,24 @@ class DashboardGenerator:
 
     function onPresetChange(val) {
       if (val === 'current') {
-        KB_DATA = JSON.parse(JSON.stringify(INITIAL_KB_DATA));
+        KB_DATA = JSON.parse(INITIAL_KB_JSON);
         const initUrl = (KB_DATA.metadata && KB_DATA.metadata.input_url) || '';
         const targetDisplay = document.getElementById('active-target-display');
         if (targetDisplay) {
           targetDisplay.textContent = initUrl ? ('Target: ' + initUrl) : 'Target: None (Enter a GitHub URL above to scan)';
         }
       } else if (val === 'synthetic') {
-        if (
-          INITIAL_KB_DATA.metadata &&
-          INITIAL_KB_DATA.metadata.is_offline_fixture &&
-          INITIAL_KB_DATA.metadata.owner === 'sample-platform'
-        ) {
-          KB_DATA = JSON.parse(JSON.stringify(INITIAL_KB_DATA));
+        if (INITIAL_KB_META.is_offline_fixture && INITIAL_KB_META.owner === 'sample-platform') {
+          KB_DATA = JSON.parse(INITIAL_KB_JSON);
           const targetDisplay = document.getElementById('active-target-display');
           if (targetDisplay) targetDisplay.textContent = 'Target: ' + (KB_DATA.metadata.input_url || 'https://github.com/sample-platform');
         } else {
           processClientRepos('sample-platform', 'https://github.com/sample-platform', SYNTHETIC_DEMO_REPOS, true);
           return;
         }
-      } else if (val === 'pallets') {
+      } else if (LIVE_PRESET_URLS[val]) {
         const input = document.getElementById('scan-target-input');
-        if (input) input.value = 'https://github.com/pallets';
-        scanAddressInput();
-        return;
-      } else if (val === 'fastapi') {
-        const input = document.getElementById('scan-target-input');
-        if (input) input.value = 'https://github.com/fastapi';
+        if (input) input.value = LIVE_PRESET_URLS[val];
         scanAddressInput();
         return;
       }
@@ -4215,6 +4344,7 @@ class DashboardGenerator:
     }
 
     function copyRawJson() {
+      syncRawJsonViewer();
       const viewer = document.getElementById('raw-json-viewer');
       if (viewer) {
         viewer.select();
@@ -4245,3 +4375,7 @@ class DashboardGenerator:
       showToast('Exporting JSON file...');
     }
 """
+        return _TEMPLATE_TOKEN_RE.sub(
+            lambda match: js_constants.get(match.group(0), match.group(0)),
+            script_template,
+        )
