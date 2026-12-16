@@ -209,7 +209,7 @@ class TestSecurityAndAccessibility(unittest.TestCase):
             exec_count += 1
             digest = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("ascii")
             self.assertIn(f"'sha256-{digest}'", allowed_hashes)
-        self.assertEqual(exec_count, 2)
+        self.assertEqual(exec_count, 3)
 
         # Zero inline HTML event handlers outside <script>
         html_no_scripts = re.sub(r"<script\b[^>]*>.*?</script>", "", html_out, flags=re.DOTALL)
@@ -635,6 +635,30 @@ class TestSecurityAndAccessibility(unittest.TestCase):
         self.assertIn("[NO MATCH]", html_out)
         self.assertNotIn("\\u2192", html_out)
         self.assertNotIn("\\u2026", html_out)
+
+        # Icon-only 3-way Light / Dark / System theme selector (zero visible text)
+        self.assertNotIn('id="btn-toggle-theme"', html_out)
+        self.assertIn('<div id="themeSelector" class="theme-selector" role="group" aria-label="Color theme">', html_out)
+        for btn_id, mode, label in (
+            ("themeBtnLight", "light", "Light theme"),
+            ("themeBtnDark", "dark", "Dark theme"),
+            ("themeBtnSystem", "system", "System theme"),
+        ):
+            btn_match = re.search(
+                rf'<button\b[^>]*id="{btn_id}"[^>]*>(.*?)</button>',
+                html_out,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(btn_match, f"Missing theme button {btn_id}")
+            full_btn = btn_match.group(0)
+            self.assertIn(f'data-theme="{mode}"', full_btn)
+            self.assertIn(f'aria-label="{label}"', full_btn)
+            self.assertIn(f'title="{label}"', full_btn)
+            self.assertIn('aria-pressed="false"', full_btn)
+            self.assertIn('<svg ', btn_match.group(1))
+            self.assertIn('aria-hidden="true"', btn_match.group(1))
+            visible_text = re.sub(r"<[^>]+>", "", btn_match.group(1)).strip()
+            self.assertEqual(visible_text, "", f"Theme button {btn_id} must have zero visible text")
 
         # Explicit label for every form control
         expected_labeled_ids = [

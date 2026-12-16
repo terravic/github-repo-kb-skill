@@ -5,9 +5,11 @@ Analyzes user software requests against a scanned repository knowledge base to i
 the best-suited repository or determine that no repository matches the query.
 """
 
+from functools import lru_cache
+import heapq
 import os
 import re
-from typing import Any, Dict, List, NamedTuple, Optional, Set
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Set, Tuple
 
 from scripts.clusterer import RepositoryClusterer
 from scripts.security_utils import MAX_JSON_DATA_BYTES, load_json_limited, validate_path_safe
@@ -26,7 +28,6 @@ STOP_WORDS: Set[str] = {
     "tell", "show", "give", "help", "about", "handling", "suited"
 }
 
-# Semantic synonym mappings
 SYNONYMS: Dict[str, Set[str]] = {
     "auth": {"authentication", "oauth", "oauth2", "oidc", "login", "identity", "jwt", "rbac", "security", "sso"},
     "authentication": {"auth", "oauth", "oauth2", "oidc", "login", "identity", "jwt", "security"},
@@ -47,6 +48,7 @@ SYNONYMS: Dict[str, Set[str]] = {
 }
 
 _QUERY_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_\-\.\+#]*")
+_EMPTY_FROZENSET: FrozenSet[str] = frozenset()
 
 
 class _ScoredRepo(NamedTuple):
@@ -56,13 +58,56 @@ class _ScoredRepo(NamedTuple):
     matched_specific: int
 
 
+class _IndexedRepo(NamedTuple):
+    repo: Dict[str, Any]
+    name: str
+    desc: str
+    readme: str
+    lang: str
+    topics: FrozenSet[str]
+    tech_stack: FrozenSet[str]
+    cluster_name: str
+    name_parts: FrozenSet[str]
+
+
+def _index_repo(repo: Dict[str, Any]) -> _IndexedRepo:
+    repo_name = repo.get("name", "").lower()
+    return _IndexedRepo(
+        repo=repo,
+        name=repo_name,
+        desc=(repo.get("description") or "").lower(),
+        readme=(repo.get("readme_summary") or "").lower(),
+        lang=(repo.get("primary_language") or "").lower(),
+        topics=frozenset(t.lower() for t in repo.get("topics", [])),
+        tech_stack=frozenset(t.lower() for t in repo.get("tech_stack", [])),
+        cluster_name=(repo.get("cluster_name") or "").lower(),
+        name_parts=frozenset((*repo_name.split("-"), *repo_name.split("_"), repo_name)),
+    )
+
+
+@lru_cache(maxsize=256)
 def _compile_word_pattern(term: str) -> re.Pattern:
     return re.compile(r"(?:^|[^a-z0-9_])" + re.escape(term) + r"(?:$|[^a-z0-9_])")
 
 
-def _word_match(term: str, text: str) -> bool:
-    """Match a keyword on token boundaries, supporting symbols like 'c++' and 'c#'."""
-    return bool(_compile_word_pattern(term).search(text))
+@lru_cache(maxsize=64)
+def _compile_synonym_group_pattern(synonyms: Tuple[str, ...]) -> re.Pattern:
+    return re.compile(
+        r"(?:^|[^a-z0-9_])(" + "|".join(re.escape(s) for s in synonyms) + r")(?:$|[^a-z0-9_])"
+    )
+
+
+_SORTED_SYNONYMS: Dict[str, Tuple[FrozenSet[str], re.Pattern]] = {
+    term: (frozenset(syns), _compile_synonym_group_pattern(tuple(sorted(syns))))
+    for term, syns in SYNONYMS.items()
+    if syns
+}
+
+
+def _first_shared(synonyms: FrozenSet[str], field_set: FrozenSet[str]) -> Optional[str]:
+    if not synonyms or synonyms.isdisjoint(field_set):
+        return None
+    return min(synonyms & field_set)
 
 
 def _confidence_label(score: float) -> str:
@@ -71,6 +116,21 @@ def _confidence_label(score: float) -> str:
     if score >= 3.5:
         return "Moderate"
     return "Low"
+
+
+def _format_candidate(item: _ScoredRepo) -> Dict[str, Any]:
+    return {
+        "id": item.repo.get("id"),
+        "name": item.repo.get("name"),
+        "html_url": item.repo.get("html_url"),
+        "description": item.repo.get("description"),
+        "primary_language": item.repo.get("primary_language"),
+        "cluster_name": item.repo.get("cluster_name"),
+        "stars": item.repo.get("stars", 0),
+        "match_score": round(item.score, 2),
+        "confidence": _confidence_label(item.score),
+        "reasons": item.reasons,
+    }
 
 
 def _no_match_response(user_query: str, message: str, **extra: Any) -> Dict[str, Any]:
@@ -91,6 +151,8 @@ class RepositoryQueryEngine:
         self.kb: Dict[str, Any] = {}
         self.repositories: List[Dict[str, Any]] = []
         self.clusters: List[Dict[str, Any]] = []
+        self._indexed_repos: List[_IndexedRepo] = []
+        self._indexed_source_id: int = -1
 
         if knowledge_base is not None:
             self._set_kb(knowledge_base)
@@ -108,6 +170,12 @@ class RepositoryQueryEngine:
             self.repositories = cluster_res.get("repositories", [])
             self.clusters = cluster_res.get("clusters", [])
 
+        self._rebuild_repo_index()
+
+    def _rebuild_repo_index(self) -> None:
+        self._indexed_repos = [_index_repo(r) for r in self.repositories]
+        self._indexed_source_id = id(self.repositories)
+
     def load_kb_file(self, kb_path: str) -> None:
         """Load knowledge base from a JSON file path."""
         safe_path = validate_path_safe(kb_path, for_write=False)
@@ -117,88 +185,90 @@ class RepositoryQueryEngine:
         self._set_kb(loaded)
 
     @staticmethod
-    def _score_repository(
-        repo: Dict[str, Any],
+    def _score_indexed_repo(
+        indexed: _IndexedRepo,
         cleaned_query: str,
         search_terms: List[str],
         term_patterns: Dict[str, re.Pattern],
+        require_specific: bool = False,
     ) -> Optional[_ScoredRepo]:
         score = 0.0
         reasons: List[str] = []
         matched_specific_count = 0
 
-        repo_name = repo.get("name", "").lower()
-        repo_desc = (repo.get("description") or "").lower()
-        readme = (repo.get("readme_summary") or "").lower()
-        lang = (repo.get("primary_language") or "").lower()
-        topics = {t.lower() for t in repo.get("topics", [])}
-        tech_stack = {t.lower() for t in repo.get("tech_stack", [])}
-        cluster_name = (repo.get("cluster_name") or "").lower()
-        name_parts = set(repo_name.split("-") + repo_name.split("_") + [repo_name])
-
-        if len(cleaned_query) > 5 and (cleaned_query in repo_desc or cleaned_query in repo_name):
+        if len(cleaned_query) > 5 and (cleaned_query in indexed.desc or cleaned_query in indexed.name):
             score += 8.0
             reasons.append("Exact phrase match in repository title or description")
 
         for term in search_terms:
             is_generic = term in GENERIC_TERMS
             term_matched = False
-            synonyms = SYNONYMS.get(term, set())
+            syn_entry = _SORTED_SYNONYMS.get(term)
+            synonyms = syn_entry[0] if syn_entry else _EMPTY_FROZENSET
+            syn_pat = syn_entry[1] if syn_entry else None
 
-            if term in name_parts:
+            if term in indexed.name_parts:
                 score += 2.0 if is_generic else 6.0
                 reasons.append(f"Repository name includes '{term}'")
                 term_matched = True
-            elif (matched_syn := next((s for s in synonyms if s in name_parts), None)) is not None:
+            elif (matched_syn := _first_shared(synonyms, indexed.name_parts)) is not None:
                 score += 1.5 if is_generic else 5.0
                 reasons.append(f"Repository name matches '{matched_syn}' (related to '{term}')")
                 term_matched = True
-            elif len(term) >= 3 and term in repo_name:
+            elif len(term) >= 3 and term in indexed.name:
                 score += 1.0 if is_generic else 3.5
                 reasons.append(f"Repository name contains keyword '{term}'")
                 term_matched = True
 
-            if term in topics:
-                score += 1.5 if is_generic else 5.0
-                reasons.append(f"Topic tag matches '{term}'")
-                term_matched = True
-            elif (matched_syn := next((s for s in synonyms if s in topics), None)) is not None:
-                score += 1.0 if is_generic else 4.0
-                reasons.append(f"Topic tag matches '{matched_syn}' (related to '{term}')")
-                term_matched = True
+            for field_set, exact_w, syn_w, exact_tpl, syn_tpl in (
+                (
+                    indexed.topics,
+                    1.5 if is_generic else 5.0,
+                    1.0 if is_generic else 4.0,
+                    "Topic tag matches '{term}'",
+                    "Topic tag matches '{syn}' (related to '{term}')",
+                ),
+                (
+                    indexed.tech_stack,
+                    1.5 if is_generic else 4.0,
+                    1.0 if is_generic else 3.5,
+                    "Tech stack includes '{term}'",
+                    "Tech stack includes '{syn}' (related to '{term}')",
+                ),
+            ):
+                if term in field_set:
+                    score += exact_w
+                    reasons.append(exact_tpl.format(term=term))
+                    term_matched = True
+                elif (matched_syn := _first_shared(synonyms, field_set)) is not None:
+                    score += syn_w
+                    reasons.append(syn_tpl.format(syn=matched_syn, term=term))
+                    term_matched = True
 
-            if term in tech_stack:
-                score += 1.5 if is_generic else 4.0
-                reasons.append(f"Tech stack includes '{term}'")
-                term_matched = True
-            elif (matched_syn := next((s for s in synonyms if s in tech_stack), None)) is not None:
-                score += 1.0 if is_generic else 3.5
-                reasons.append(f"Tech stack includes '{matched_syn}' (related to '{term}')")
-                term_matched = True
-
-            if term == lang:
+            if term == indexed.lang:
                 score += 4.0
                 reasons.append(f"Primary programming language is '{term.title()}'")
                 term_matched = True
 
             term_pat = term_patterns[term]
-            if term_pat.search(repo_desc):
-                score += 1.0 if is_generic else 3.5
-                reasons.append(f"Description mentions '{term}'")
-                term_matched = True
-            elif (
-                matched_syn := next((s for s in synonyms if term_patterns[s].search(repo_desc)), None)
-            ) is not None:
-                score += 0.5 if is_generic else 2.5
-                reasons.append(f"Description mentions '{matched_syn}' (related to '{term}')")
-                term_matched = True
+            if indexed.desc:
+                if term_pat.search(indexed.desc):
+                    score += 1.0 if is_generic else 3.5
+                    reasons.append(f"Description mentions '{term}'")
+                    term_matched = True
+                elif syn_pat is not None and (syn_match := syn_pat.search(indexed.desc)) is not None:
+                    score += 0.5 if is_generic else 2.5
+                    reasons.append(
+                        f"Description mentions '{syn_match.group(1)}' (related to '{term}')"
+                    )
+                    term_matched = True
 
-            if term_pat.search(readme):
+            if indexed.readme and term_pat.search(indexed.readme):
                 score += 0.5 if is_generic else 2.0
                 reasons.append(f"Readme mentions '{term}'")
                 term_matched = True
 
-            if term_pat.search(cluster_name):
+            if indexed.cluster_name and term_pat.search(indexed.cluster_name):
                 score += 0.5 if is_generic else 2.0
                 reasons.append(f"Belongs to domain '{term}'")
                 term_matched = True
@@ -206,9 +276,19 @@ class RepositoryQueryEngine:
             if term_matched and not is_generic:
                 matched_specific_count += 1
 
-        if score <= 0:
+        if score <= 0 or (require_specific and matched_specific_count == 0):
             return None
-        return _ScoredRepo(score, repo, list(dict.fromkeys(reasons)), matched_specific_count)
+        return _ScoredRepo(score, indexed.repo, list(dict.fromkeys(reasons)), matched_specific_count)
+
+    @classmethod
+    def _score_repository(
+        cls,
+        repo: Dict[str, Any],
+        cleaned_query: str,
+        search_terms: List[str],
+        term_patterns: Dict[str, re.Pattern],
+    ) -> Optional[_ScoredRepo]:
+        return cls._score_indexed_repo(_index_repo(repo), cleaned_query, search_terms, term_patterns)
 
     def query(self, user_query: str, top_k: int = 3, min_score_threshold: float = 3.5) -> Dict[str, Any]:
         """
@@ -238,28 +318,30 @@ class RepositoryQueryEngine:
                 "No specific keywords found in query. Please describe specific functionality or technology.",
             )
 
-        # Precompile word-boundary patterns once for all unique query terms and synonyms
-        term_patterns: Dict[str, re.Pattern] = {}
-        for term in search_terms:
-            if term not in term_patterns:
-                term_patterns[term] = _compile_word_pattern(term)
-            for syn in SYNONYMS.get(term, ()):
-                if syn not in term_patterns:
-                    term_patterns[syn] = _compile_word_pattern(syn)
+        if (
+            self._indexed_source_id != id(self.repositories)
+            or len(self._indexed_repos) != len(self.repositories)
+        ):
+            self._rebuild_repo_index()
 
-        specific_terms = [t for t in search_terms if t not in GENERIC_TERMS]
+        term_patterns = {term: _compile_word_pattern(term) for term in set(search_terms)}
+        require_specific = any(t not in GENERIC_TERMS for t in search_terms)
+
         scored_results: List[_ScoredRepo] = []
-        for repo in self.repositories:
-            scored = self._score_repository(repo, cleaned_query, search_terms, term_patterns)
+        for indexed in self._indexed_repos:
+            scored = self._score_indexed_repo(
+                indexed,
+                cleaned_query,
+                search_terms,
+                term_patterns,
+                require_specific=require_specific,
+            )
             if scored is not None:
                 scored_results.append(scored)
 
-        if specific_terms:
-            scored_results = [r for r in scored_results if r.matched_specific > 0]
+        top_results = heapq.nlargest(max(top_k, 1), scored_results, key=lambda r: r.score)
 
-        scored_results.sort(key=lambda r: r.score, reverse=True)
-
-        if not scored_results or scored_results[0].score < min_score_threshold:
+        if not top_results or top_results[0].score < min_score_threshold:
             available_domains = [
                 c["name"].strip()
                 for c in self.clusters
@@ -275,41 +357,19 @@ class RepositoryQueryEngine:
                 available_domains=available_domains,
             )
 
-        candidates = [
-            {
-                "id": item.repo.get("id"),
-                "name": item.repo.get("name"),
-                "html_url": item.repo.get("html_url"),
-                "description": item.repo.get("description"),
-                "primary_language": item.repo.get("primary_language"),
-                "cluster_name": item.repo.get("cluster_name"),
-                "stars": item.repo.get("stars", 0),
-                "match_score": round(item.score, 2),
-                "confidence": _confidence_label(item.score),
-                "reasons": item.reasons,
-            }
-            for item in scored_results[:top_k]
-        ]
-
-        best = scored_results[0]
-        confidence = _confidence_label(best.score)
+        candidates = [_format_candidate(item) for item in top_results[:top_k]]
+        best = top_results[0]
+        best_candidate = candidates[0] if candidates else _format_candidate(best)
+        confidence = best_candidate["confidence"]
         best_match_payload = {
-            "name": best.repo.get("name"),
-            "html_url": best.repo.get("html_url"),
-            "description": best.repo.get("description"),
-            "primary_language": best.repo.get("primary_language"),
-            "cluster_name": best.repo.get("cluster_name"),
-            "stars": best.repo.get("stars", 0),
+            **{k: v for k, v in best_candidate.items() if k != "id"},
             "topics": best.repo.get("topics", []),
             "tech_stack": best.repo.get("tech_stack", []),
-            "match_score": round(best.score, 2),
-            "confidence": confidence,
             "justification": (
                 f"Repository '{best.repo.get('name')}' is best suited because: "
                 + "; ".join(best.reasons[:3])
                 + "."
             ),
-            "reasons": best.reasons,
         }
 
         return {

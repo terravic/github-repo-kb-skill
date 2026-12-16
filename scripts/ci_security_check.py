@@ -17,12 +17,13 @@ import hashlib
 import os
 import re
 import sys
-from typing import List, Tuple
+from typing import Dict, List, Set, Tuple
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_VENDOR_D3_RELPATH = os.path.join("scripts", "vendor", "d3.v7.min.js")
 
 EXPECTED_VENDOR_HASHES = {
-    os.path.join("scripts", "vendor", "d3.v7.min.js"): (
+    _VENDOR_D3_RELPATH: (
         "f2094bbf6141b359722c4fe454eb6c4b0f0e42cc10cc7af921fc158fceb86539"
     ),
     os.path.join("scripts", "vendor", "D3_LICENSE"): (
@@ -62,9 +63,17 @@ SECRET_REGEXES: List[Tuple[str, re.Pattern]] = [
     ),
 ]
 
+# Combine into a single named-group alternation regex so each file is scanned in one pass.
+_SECRET_GROUP_LABELS: Dict[str, str] = {
+    f"p{idx}": label for idx, (label, _) in enumerate(SECRET_REGEXES)
+}
+_COMBINED_SECRET_RE = re.compile(
+    "|".join(f"(?P<p{idx}>{pat.pattern})" for idx, (_, pat) in enumerate(SECRET_REGEXES))
+)
+
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
 SKIP_SECRET_SCAN_RELPATHS = {
-    os.path.join("scripts", "vendor", "d3.v7.min.js"),
+    _VENDOR_D3_RELPATH,
 }
 BINARY_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".woff", ".woff2", ".zip"}
 
@@ -112,10 +121,10 @@ def _scan_file_for_secrets(full_path: str, rel_path: str) -> List[str]:
     except OSError:
         return []
     found: List[str] = []
-    for label, pat in SECRET_REGEXES:
-        for match in pat.finditer(content):
-            line_no = content.count("\n", 0, match.start()) + 1
-            found.append(f"[SECRET] Potential {label} detected in {rel_path}:{line_no}")
+    for match in _COMBINED_SECRET_RE.finditer(content):
+        label = _SECRET_GROUP_LABELS[match.lastgroup or "p0"]
+        line_no = content.count("\n", 0, match.start()) + 1
+        found.append(f"[SECRET] Potential {label} detected in {rel_path}:{line_no}")
     return found
 
 
@@ -136,6 +145,58 @@ def check_secrets() -> List[str]:
 
 
 ALLOWED_RUNTIME_HOSTS = {"api.github.com", "github.com", "www.github.com"}
+
+
+def _audit_dashboard_scripts(
+    html_text: str, allowed_hashes: Set[str], rel_path: str
+) -> Tuple[List[str], str, str]:
+    errors: List[str] = []
+    expected_d3_hex = EXPECTED_VENDOR_HASHES[_VENDOR_D3_RELPATH]
+    found_vendored_d3 = False
+    exec_script_count = 0
+    non_vendor_parts: List[str] = []
+    html_only_parts: List[str] = []
+    last_end = 0
+
+    for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE):
+        attrs, body = m.group(1), m.group(2)
+        outside_chunk = html_text[last_end : m.start()]
+        non_vendor_parts.append(outside_chunk)
+        html_only_parts.append(outside_chunk)
+        last_end = m.end()
+
+        if re.search(r'type\s*=\s*["\']application/json["\']', attrs, re.IGNORECASE):
+            continue
+
+        exec_script_count += 1
+        sha = hashlib.sha256(body.encode("utf-8"))
+        b64_digest = base64.b64encode(sha.digest()).decode("ascii")
+        token = f"'sha256-{b64_digest}'"
+        if token not in allowed_hashes:
+            errors.append(
+                f"[DASHBOARD] Executable <script> block #{exec_script_count} hash {token} "
+                f"not listed in CSP script-src in {rel_path}"
+            )
+        if sha.hexdigest() == expected_d3_hex:
+            found_vendored_d3 = True
+        else:
+            non_vendor_parts.append(body)
+
+    tail_chunk = html_text[last_end:]
+    non_vendor_parts.append(tail_chunk)
+    html_only_parts.append(tail_chunk)
+
+    if exec_script_count < 3:
+        errors.append(
+            f"[DASHBOARD] Expected at least 3 executable script blocks (theme-init + D3 + app) "
+            f"in {rel_path}, found {exec_script_count}"
+        )
+    if not found_vendored_d3:
+        errors.append(
+            f"[DASHBOARD] Verified vendored D3 v7.9.0 script block not found in {rel_path}"
+        )
+
+    return errors, "\n".join(non_vendor_parts), "".join(html_only_parts)
 
 
 def check_dashboard_html(rel_path: str) -> List[str]:
@@ -182,53 +243,12 @@ def check_dashboard_html(rel_path: str) -> List[str]:
         )
 
     allowed_hashes = set(re.findall(r"'sha256-[A-Za-z0-9+/=]+'", script_src))
-    expected_d3_hex = EXPECTED_VENDOR_HASHES[os.path.join("scripts", "vendor", "d3.v7.min.js")]
-    found_vendored_d3 = False
-
-    exec_script_count = 0
-    non_vendor_parts: List[str] = []
-    html_only_parts: List[str] = []
-    last_end = 0
-
-    for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE):
-        attrs, body = m.group(1), m.group(2)
-        outside_chunk = html_text[last_end : m.start()]
-        non_vendor_parts.append(outside_chunk)
-        html_only_parts.append(outside_chunk)
-        last_end = m.end()
-
-        if re.search(r'type\s*=\s*["\']application/json["\']', attrs, re.IGNORECASE):
-            continue
-
-        exec_script_count += 1
-        sha = hashlib.sha256(body.encode("utf-8"))
-        b64_digest = base64.b64encode(sha.digest()).decode("ascii")
-        token = f"'sha256-{b64_digest}'"
-        if token not in allowed_hashes:
-            errors.append(
-                f"[DASHBOARD] Executable <script> block #{exec_script_count} hash {token} "
-                f"not listed in CSP script-src in {rel_path}"
-            )
-        if sha.hexdigest() == expected_d3_hex:
-            found_vendored_d3 = True
-        else:
-            non_vendor_parts.append(body)
-
-    tail_chunk = html_text[last_end:]
-    non_vendor_parts.append(tail_chunk)
-    html_only_parts.append(tail_chunk)
-
-    if exec_script_count < 2:
-        errors.append(
-            f"[DASHBOARD] Expected at least 2 executable script blocks (D3 + app) in {rel_path}, found {exec_script_count}"
-        )
-    if not found_vendored_d3:
-        errors.append(
-            f"[DASHBOARD] Verified vendored D3 v7.9.0 script block not found in {rel_path}"
-        )
+    script_errors, non_vendor_text, html_only_text = _audit_dashboard_scripts(
+        html_text, allowed_hashes, rel_path
+    )
+    errors.extend(script_errors)
 
     # Verify all external URLs outside vendored D3/data block belong strictly to runtime host allowlist
-    non_vendor_text = "\n".join(non_vendor_parts)
     for url_match in re.finditer(r"https?://([A-Za-z0-9._-]+)", non_vendor_text, re.IGNORECASE):
         host = url_match.group(1).lower()
         if host not in ALLOWED_RUNTIME_HOSTS:
@@ -237,7 +257,7 @@ def check_dashboard_html(rel_path: str) -> List[str]:
             )
 
     # Verify zero inline HTML event handlers outside <script> blocks
-    handler_match = INLINE_HANDLER_RE.search("".join(html_only_parts))
+    handler_match = INLINE_HANDLER_RE.search(html_only_text)
     if handler_match:
         errors.append(
             f"[DASHBOARD] Inline HTML event handler '{handler_match.group(0).strip()}' found in {rel_path}"

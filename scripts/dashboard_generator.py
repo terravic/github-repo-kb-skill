@@ -7,7 +7,7 @@ expandable cluster cards, searchable repository data tables, inspection drawers,
 a hardened client-side scanner, and a local Repository Matcher and Search tool.
 """
 
-import base64
+from functools import lru_cache
 import hashlib
 import html
 import json
@@ -17,10 +17,37 @@ from typing import Any, Dict, Tuple
 
 from scripts.clusterer import THEMATIC_TAXONOMY
 from scripts.query_engine import GENERIC_TERMS, STOP_WORDS, SYNONYMS
-from scripts.security_utils import validate_path_safe, write_text_safe
+from scripts.security_utils import csp_sha256_token, validate_path_safe, write_text_safe
 
 _CLOSING_SCRIPT_BYTES_RE = re.compile(rb"</script", re.IGNORECASE)
 _TEMPLATE_TOKEN_RE = re.compile(r"__[A-Z0-9_]+__")
+_SCRIPT_JSON_TRANS = str.maketrans(
+    {
+        "&": "\\u0026",
+        "<": "\\u003c",
+        ">": "\\u003e",
+        "\u2028": "\\u2028",
+        "\u2029": "\\u2029",
+    }
+)
+
+
+@lru_cache(maxsize=2)
+def _read_verified_d3_cached(
+    path: str, expected_sha256: str, mtime_ns: int, size: int
+) -> Tuple[str, str]:
+    del mtime_ns, size  # Cache key discriminators for tamper/update invalidation.
+    with open(path, "rb") as f:
+        raw_bytes = f.read()
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha != expected_sha256:
+        raise RuntimeError(
+            f"Vendored D3 SHA-256 integrity mismatch: expected {expected_sha256}, "
+            f"got {actual_sha}."
+        )
+    if _CLOSING_SCRIPT_BYTES_RE.search(raw_bytes):
+        raise RuntimeError("Vendored D3 bundle contains unexpected closing script tag.")
+    return raw_bytes.decode("utf-8"), csp_sha256_token(raw_bytes)
 
 
 class DashboardGenerator:
@@ -32,6 +59,8 @@ class DashboardGenerator:
     VENDOR_D3_SHA256 = (
         "f2094bbf6141b359722c4fe454eb6c4b0f0e42cc10cc7af921fc158fceb86539"
     )
+    THEME_STORAGE_KEY = "github-repo-kb-theme"
+    _DARK_MEDIA_QUERY = "(prefers-color-scheme: dark)"
 
     def __init__(self, output_dir: str = "output"):
         self.output_dir = output_dir
@@ -39,23 +68,15 @@ class DashboardGenerator:
     @classmethod
     def _load_vendored_d3_with_csp(cls) -> Tuple[str, str]:
         """Load vendored D3.js v7 bundle, verify pinned SHA-256, and return (source, csp_token)."""
-        if not os.path.isfile(cls.VENDOR_D3_PATH):
+        try:
+            st = os.stat(cls.VENDOR_D3_PATH)
+        except OSError as exc:
             raise RuntimeError(
                 f"Vendored D3 bundle not found at '{cls.VENDOR_D3_PATH}'."
-            )
-        with open(cls.VENDOR_D3_PATH, "rb") as f:
-            raw_bytes = f.read()
-        sha = hashlib.sha256(raw_bytes)
-        actual_sha = sha.hexdigest()
-        if actual_sha != cls.VENDOR_D3_SHA256:
-            raise RuntimeError(
-                f"Vendored D3 SHA-256 integrity mismatch: expected {cls.VENDOR_D3_SHA256}, "
-                f"got {actual_sha}."
-            )
-        if _CLOSING_SCRIPT_BYTES_RE.search(raw_bytes):
-            raise RuntimeError("Vendored D3 bundle contains unexpected closing script tag.")
-        csp_token = f"'sha256-{base64.b64encode(sha.digest()).decode('ascii')}'"
-        return raw_bytes.decode("utf-8"), csp_token
+            ) from exc
+        return _read_verified_d3_cached(
+            cls.VENDOR_D3_PATH, cls.VENDOR_D3_SHA256, st.st_mtime_ns, st.st_size
+        )
 
     @classmethod
     def _load_vendored_d3(cls) -> str:
@@ -65,20 +86,24 @@ class DashboardGenerator:
     @staticmethod
     def _safe_json_for_script(data: Any) -> str:
         """Serialize JSON safely for embedding inside <script type='application/json'>."""
-        raw = json.dumps(data, ensure_ascii=False)
-        return (
-            raw.replace("&", "\\u0026")
-            .replace("<", "\\u003c")
-            .replace(">", "\\u003e")
-            .replace("\u2028", "\\u2028")
-            .replace("\u2029", "\\u2029")
-        )
+        return json.dumps(data, ensure_ascii=False).translate(_SCRIPT_JSON_TRANS)
 
     @staticmethod
     def _csp_sha256(script_body: str) -> str:
         """Compute exact CSP sha256-<base64> token for an inline script block."""
-        digest = hashlib.sha256(script_body.encode("utf-8")).digest()
-        return f"'sha256-{base64.b64encode(digest).decode('ascii')}'"
+        return csp_sha256_token(script_body)
+
+    @classmethod
+    @lru_cache(maxsize=1)
+    def _get_static_scripts_with_csp(cls) -> Tuple[str, str, str, str]:
+        theme_init = cls._get_theme_init_script()
+        app_script = cls._get_app_script()
+        return (
+            theme_init,
+            cls._csp_sha256(theme_init),
+            app_script,
+            cls._csp_sha256(app_script),
+        )
 
     def generate(
         self,
@@ -116,12 +141,15 @@ class DashboardGenerator:
     def _build_html(self, data: Dict[str, Any]) -> str:
         json_data_str = self._safe_json_for_script(data)
         d3_script_body, d3_hash = self._load_vendored_d3_with_csp()
-        app_script_body = self._get_app_script()
-
-        app_hash = self._csp_sha256(app_script_body)
+        (
+            theme_init_script_body,
+            theme_init_hash,
+            app_script_body,
+            app_hash,
+        ) = self._get_static_scripts_with_csp()
         csp_content = (
             "default-src 'none'; "
-            f"script-src {d3_hash} {app_hash}; "
+            f"script-src {theme_init_hash} {d3_hash} {app_hash}; "
             "style-src 'unsafe-inline'; "
             "connect-src https://api.github.com; "
             "img-src 'self' data:; "
@@ -196,7 +224,7 @@ class DashboardGenerator:
       --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.32);
     }
 
-    [data-theme="light"] {
+    :root[data-theme="light"] {
       --bg-base: #f8fafc;
       --bg-surface: #ffffff;
       --bg-surface-elevated: #eef2f6;
@@ -411,6 +439,56 @@ class DashboardGenerator:
 
     .topbar-actions select {
       max-width: 100%;
+    }
+
+    .theme-selector {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      background-color: var(--bg-base);
+      border: 1px solid var(--border-control);
+      border-radius: 6px;
+      min-height: 28px;
+    }
+
+    .theme-selector-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 24px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background-color: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .theme-selector-btn:hover {
+      background-color: var(--bg-surface-elevated);
+      color: var(--text-main);
+    }
+
+    .theme-selector-btn.active,
+    .theme-selector-btn[aria-pressed="true"] {
+      background-color: var(--primary);
+      border-color: var(--primary);
+      color: #ffffff;
+    }
+
+    .theme-selector-btn svg {
+      display: block;
+      flex-shrink: 0;
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
     }
 
     .metric-grid {
@@ -1278,6 +1356,7 @@ class DashboardGenerator:
       }
     }
   </style>
+  <script>__THEME_INIT_SCRIPT__</script>
 </head>
 <body>
   <a href="#main-content" class="skip-link">Skip to main content</a>
@@ -1310,7 +1389,25 @@ class DashboardGenerator:
         <option value="pallets">Pallets Org (Live GitHub Fetch)</option>
         <option value="fastapi">FastAPI Ecosystem (Live GitHub Fetch)</option>
       </select>
-      <button type="button" id="btn-toggle-theme" class="btn btn-sm" aria-pressed="false" aria-label="Switch to light theme">Theme</button>
+      <div id="themeSelector" class="theme-selector" role="group" aria-label="Color theme">
+        <button type="button" id="themeBtnLight" class="theme-selector-btn" data-theme="light" title="Light theme" aria-label="Light theme" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+        </button>
+        <button type="button" id="themeBtnDark" class="theme-selector-btn" data-theme="dark" title="Dark theme" aria-label="Dark theme" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <button type="button" id="themeBtnSystem" class="theme-selector-btn" data-theme="system" title="System theme" aria-label="System theme" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+            <path d="M8 21h8M12 17v4"></path>
+          </svg>
+        </button>
+      </div>
       <button type="button" id="btn-export-json" class="btn btn-sm">Export JSON</button>
       <button type="button" id="btn-print-view" class="btn btn-primary btn-sm">Print View</button>
     </div>
@@ -1496,7 +1593,7 @@ class DashboardGenerator:
   </main>
 
   <footer class="site-footer" role="contentinfo">
-    <span>Offline-first dashboard: zero cookies, zero browser storage, and zero external requests on load.</span>
+    <span>Offline-first dashboard: zero cookies, local theme preference only, and zero external requests on load.</span>
     <span>Live scanning ("Scan Address" or live presets) sends requests directly to <code>https://api.github.com</code>.</span>
   </footer>
 
@@ -1513,6 +1610,7 @@ class DashboardGenerator:
             "__TITLE_NAME__": html.escape(title_name, quote=True),
             "__TARGET_DISPLAY__": html.escape(target_display, quote=True),
             "__INPUT_VALUE__": html.escape(input_value, quote=True),
+            "__THEME_INIT_SCRIPT__": theme_init_script_body,
             "__EMBEDDED_JSON__": json_data_str,
             "__D3_SCRIPT__": d3_script_body,
             "__APP_SCRIPT__": app_script_body,
@@ -1523,8 +1621,31 @@ class DashboardGenerator:
         )
 
     @classmethod
+    def _get_theme_init_script(cls) -> str:
+        """Synchronous anti-FOUC theme initializer executed in <head> before first paint."""
+        key_json = cls._safe_json_for_script(cls.THEME_STORAGE_KEY)
+        media_json = cls._safe_json_for_script(cls._DARK_MEDIA_QUERY)
+        return (
+            "(function () {\n"
+            "  var pref = 'system';\n"
+            "  try {\n"
+            f"    var stored = localStorage.getItem({key_json});\n"
+            "    if (stored === 'light' || stored === 'dark' || stored === 'system') pref = stored;\n"
+            "  } catch (e) {}\n"
+            "  var effective = pref;\n"
+            "  if (pref === 'system') {\n"
+            f"    var prefersDark = Boolean(window.matchMedia && window.matchMedia({media_json}).matches);\n"
+            "    effective = prefersDark ? 'dark' : 'light';\n"
+            "  }\n"
+            "  document.documentElement.setAttribute('data-theme', effective);\n"
+            "})();"
+        )
+
+    @classmethod
     def _get_app_script(cls) -> str:
         js_constants = {
+            "__THEME_STORAGE_KEY_JSON__": cls._safe_json_for_script(cls.THEME_STORAGE_KEY),
+            "__DARK_MEDIA_QUERY_JSON__": cls._safe_json_for_script(cls._DARK_MEDIA_QUERY),
             "__GENERIC_TERMS_JSON__": cls._safe_json_for_script(sorted(GENERIC_TERMS)),
             "__STOP_WORDS_JSON__": cls._safe_json_for_script(sorted(STOP_WORDS)),
             "__SYNONYMS_JSON__": cls._safe_json_for_script(
@@ -1548,14 +1669,19 @@ class DashboardGenerator:
     let semanticZoomRaf = null;
     let lastScaleApplied = null;
     let lastFocusKey = null;
+    let lastFocusedIds = new Set();
     let linkPathsScale = null;
     let hullLineGen = null;
+    let cachedViewport = { width: 900, height: 660 };
+    let tooltipMetrics = null;
     let rawNodes = [];
     let rawLinks = [];
     let nodeById = new Map();
     let nodeByName = new Map();
     let neighborsById = new Map();
     let linksByNodeId = new Map();
+    let cachedNormalizedRepos = null;
+    let cachedNormalizedSource = null;
     let activeClusterCenters = {};
     let layoutBaseRadius = 360;
     let selectedNodeId = null;
@@ -1571,6 +1697,7 @@ class DashboardGenerator:
     let activeMatrixPair = null;
     let toastTimer = null;
 
+    const EMPTY_SET = new Set();
     const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
     const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$/;
     const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
@@ -1591,9 +1718,7 @@ class DashboardGenerator:
       id: "general-utilities",
       name: "General & Utilities",
       description: "General purpose repositories and multi-disciplinary tools.",
-      color: "#64748B",
-      keywords: [],
-      languages: []
+      color: "#64748B"
     };
 
     const SYNTHETIC_DEMO_REPOS = [
@@ -1623,9 +1748,9 @@ class DashboardGenerator:
       return new RegExp('(?:^|[^a-z0-9_])' + escapeRegExp(term) + '(?:$|[^a-z0-9_])');
     }
 
-    function wordMatch(term, text) {
-      if (!term || !text) return false;
-      return compileWordRegex(term).test(text);
+    function compileSynonymGroupRegex(synonyms) {
+      if (!synonyms || synonyms.length === 0) return null;
+      return new RegExp('(?:^|[^a-z0-9_])(' + synonyms.map(escapeRegExp).join('|') + ')(?:$|[^a-z0-9_])');
     }
 
     function tokenizeForCluster(text) {
@@ -1682,7 +1807,7 @@ class DashboardGenerator:
 
     function renderClusterBadgeHtml(name, color) {
       const safeColor = sanitizeColor(color, '#3B82F6');
-      return `<span class="badge cluster-badge"><span class="color-dot" style="background-color: ${safeColor};" aria-hidden="true"></span><span>${escapeHtml(name || 'General')}</span></span>`;
+      return `<span class="badge"><span class="color-dot" style="background-color: ${safeColor};" aria-hidden="true"></span><span>${escapeHtml(name || 'General')}</span></span>`;
     }
 
     function renderSafeLinkHtml(url, labelText, className = 'ext-link') {
@@ -1702,30 +1827,54 @@ class DashboardGenerator:
       refreshAllViews();
     });
 
+    function onById(id, eventName, handler) {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener(eventName, handler);
+    }
+
+    function getGraphViewportSize(fallbackW = 900, fallbackH = 660) {
+      const container = document.getElementById('graph-container');
+      const width = container ? (container.clientWidth || fallbackW) : fallbackW;
+      const height = container ? (container.clientHeight || fallbackH) : fallbackH;
+      cachedViewport = { width, height };
+      return cachedViewport;
+    }
+
+    function handleDelegatedClick(event) {
+      const focusBtn = event.target.closest('[data-focus-node]');
+      if (focusBtn) {
+        event.stopPropagation();
+        const nodeId = focusBtn.getAttribute('data-focus-node');
+        if (nodeId !== null) focusNodeOnGraph(nodeId);
+        return;
+      }
+
+      const matrixBtn = event.target.closest('[data-matrix-src][data-matrix-tgt]');
+      if (matrixBtn) {
+        const src = matrixBtn.getAttribute('data-matrix-src');
+        const tgt = matrixBtn.getAttribute('data-matrix-tgt');
+        if (src && tgt) filterMatrixCell(src, tgt);
+        return;
+      }
+
+      const clusterToggle = event.target.closest('.cluster-card-toggle');
+      if (clusterToggle) {
+        const card = clusterToggle.closest('.cluster-card');
+        if (card) toggleClusterCard(card, clusterToggle);
+      }
+    }
+
     function bindStaticEvents() {
-      const scanInput = document.getElementById('scan-target-input');
-      if (scanInput) {
-        scanInput.addEventListener('keydown', (event) => {
-          if (event.key === 'Enter') scanAddressInput();
-        });
-      }
+      onById('scan-target-input', 'keydown', (event) => {
+        if (event.key === 'Enter') scanAddressInput();
+      });
+      onById('btn-scan-address', 'click', () => scanAddressInput());
+      onById('preset-selector', 'change', (event) => onPresetChange(event.target.value));
 
-      const btnScan = document.getElementById('btn-scan-address');
-      if (btnScan) btnScan.addEventListener('click', () => scanAddressInput());
+      initThemeController();
 
-      const presetSelector = document.getElementById('preset-selector');
-      if (presetSelector) {
-        presetSelector.addEventListener('change', (event) => onPresetChange(event.target.value));
-      }
-
-      const btnTheme = document.getElementById('btn-toggle-theme');
-      if (btnTheme) btnTheme.addEventListener('click', () => toggleTheme());
-
-      const btnExport = document.getElementById('btn-export-json');
-      if (btnExport) btnExport.addEventListener('click', () => exportDataJson());
-
-      const btnPrint = document.getElementById('btn-print-view');
-      if (btnPrint) btnPrint.addEventListener('click', () => window.print());
+      onById('btn-export-json', 'click', () => exportDataJson());
+      onById('btn-print-view', 'click', () => window.print());
 
       // Accessible ARIA tab switching + Arrow, Home, and End keyboard navigation
       const tabButtons = Array.from(document.querySelectorAll('.tab-btn[role="tab"]'));
@@ -1735,60 +1884,49 @@ class DashboardGenerator:
           if (tabId) switchTab(tabId);
         });
         btn.addEventListener('keydown', (event) => {
-          let nextIdx = null;
-          if (event.key === 'ArrowRight') nextIdx = (index + 1) % tabButtons.length;
-          else if (event.key === 'ArrowLeft') nextIdx = (index - 1 + tabButtons.length) % tabButtons.length;
-          else if (event.key === 'Home') nextIdx = 0;
-          else if (event.key === 'End') nextIdx = tabButtons.length - 1;
-          if (nextIdx !== null) {
-            event.preventDefault();
-            const targetBtn = tabButtons[nextIdx];
-            const tabId = targetBtn.getAttribute('data-tab');
-            if (tabId) switchTab(tabId);
-            targetBtn.focus();
-          }
+          const keyOffsets = {
+            ArrowRight: (index + 1) % tabButtons.length,
+            ArrowLeft: (index - 1 + tabButtons.length) % tabButtons.length,
+            Home: 0,
+            End: tabButtons.length - 1
+          };
+          const nextIdx = keyOffsets[event.key];
+          if (nextIdx === undefined) return;
+          event.preventDefault();
+          const targetBtn = tabButtons[nextIdx];
+          const tabId = targetBtn.getAttribute('data-tab');
+          if (tabId) switchTab(tabId);
+          targetBtn.focus();
         });
       });
 
-      const graphSearch = document.getElementById('graph-search');
-      if (graphSearch) graphSearch.addEventListener('input', (e) => onGraphSearch(e.target.value));
+      onById('graph-search', 'input', (e) => {
+        activeSearchQuery = (e.target.value || '').trim().toLowerCase();
+        refreshGraphHighlights();
+      });
+      onById('graph-cluster-filter', 'change', (e) => onClusterFilterChange(e.target.value));
+      onById('graph-edge-filter', 'change', (e) => {
+        activeEdgeFilter = e.target.value;
+        refreshGraphHighlights();
+      });
+      onById('graph-label-mode', 'change', (e) => {
+        activeLabelMode = e.target.value || 'smart';
+        updateSemanticZoom();
+      });
+      onById('graph-spacing-mode', 'change', (e) => {
+        activeSpacingMode = e.target.value || 'balanced';
+        recomputeGraphSpacing();
+      });
+      onById('btn-reset-graph', 'click', () => resetGraphView());
+      onById('btn-toggle-physics', 'click', () => togglePhysics());
+      onById('btn-zoom-in', 'click', () => zoomGraphBy(1.35));
+      onById('btn-zoom-out', 'click', () => zoomGraphBy(0.74));
+      onById('btn-zoom-fit', 'click', () => zoomToFitAll(true));
 
-      const graphClusterFilter = document.getElementById('graph-cluster-filter');
-      if (graphClusterFilter) graphClusterFilter.addEventListener('change', (e) => onClusterFilterChange(e.target.value));
-
-      const graphEdgeFilter = document.getElementById('graph-edge-filter');
-      if (graphEdgeFilter) graphEdgeFilter.addEventListener('change', (e) => onEdgeFilterChange(e.target.value));
-
-      const graphLabelMode = document.getElementById('graph-label-mode');
-      if (graphLabelMode) graphLabelMode.addEventListener('change', (e) => onLabelModeChange(e.target.value));
-
-      const graphSpacingMode = document.getElementById('graph-spacing-mode');
-      if (graphSpacingMode) graphSpacingMode.addEventListener('change', (e) => onSpacingModeChange(e.target.value));
-
-      const btnResetGraph = document.getElementById('btn-reset-graph');
-      if (btnResetGraph) btnResetGraph.addEventListener('click', () => resetGraphView());
-
-      const btnTogglePhysics = document.getElementById('btn-toggle-physics');
-      if (btnTogglePhysics) btnTogglePhysics.addEventListener('click', () => togglePhysics());
-
-      const btnZoomIn = document.getElementById('btn-zoom-in');
-      if (btnZoomIn) btnZoomIn.addEventListener('click', () => zoomGraphBy(1.35));
-
-      const btnZoomOut = document.getElementById('btn-zoom-out');
-      if (btnZoomOut) btnZoomOut.addEventListener('click', () => zoomGraphBy(0.74));
-
-      const btnZoomFit = document.getElementById('btn-zoom-fit');
-      if (btnZoomFit) btnZoomFit.addEventListener('click', () => zoomToFitAll(true));
-
-      const matcherInput = document.getElementById('matcher-query-input');
-      if (matcherInput) {
-        matcherInput.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') executeMatcherQuery();
-        });
-      }
-
-      const btnRunMatcher = document.getElementById('btn-run-matcher');
-      if (btnRunMatcher) btnRunMatcher.addEventListener('click', () => executeMatcherQuery());
+      onById('matcher-query-input', 'keydown', (e) => {
+        if (e.key === 'Enter') executeMatcherQuery();
+      });
+      onById('btn-run-matcher', 'click', () => executeMatcherQuery());
 
       document.querySelectorAll('.chip-btn[data-chip-query]').forEach((chip) => {
         chip.addEventListener('click', () => {
@@ -1796,11 +1934,8 @@ class DashboardGenerator:
         });
       });
 
-      const repoTableSearch = document.getElementById('repo-table-search');
-      if (repoTableSearch) repoTableSearch.addEventListener('input', () => filterRepoTable());
-
-      const tableClusterFilter = document.getElementById('table-cluster-filter');
-      if (tableClusterFilter) tableClusterFilter.addEventListener('change', () => filterRepoTable());
+      onById('repo-table-search', 'input', () => filterRepoTable());
+      onById('table-cluster-filter', 'change', () => filterRepoTable());
 
       document.querySelectorAll('.table-sort-btn[data-sort-col]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -1809,42 +1944,21 @@ class DashboardGenerator:
         });
       });
 
-      const btnCopyJson = document.getElementById('btn-copy-json');
-      if (btnCopyJson) btnCopyJson.addEventListener('click', () => copyRawJson());
+      onById('btn-copy-json', 'click', () => copyRawJson());
 
       // Delegated handlers for dynamically rendered controls (zero inline onclick)
-      document.addEventListener('click', (event) => {
-        const focusBtn = event.target.closest('[data-focus-node]');
-        if (focusBtn) {
-          event.stopPropagation();
-          const nodeId = focusBtn.getAttribute('data-focus-node');
-          if (nodeId !== null) focusNodeOnGraph(nodeId);
-          return;
-        }
-
-        const matrixBtn = event.target.closest('[data-matrix-src][data-matrix-tgt]');
-        if (matrixBtn) {
-          const src = matrixBtn.getAttribute('data-matrix-src');
-          const tgt = matrixBtn.getAttribute('data-matrix-tgt');
-          if (src && tgt) filterMatrixCell(src, tgt);
-          return;
-        }
-
-        const clusterToggle = event.target.closest('.cluster-card-toggle');
-        if (clusterToggle) {
-          const card = clusterToggle.closest('.cluster-card');
-          if (card) toggleClusterCard(card, clusterToggle);
-        }
-      });
+      document.addEventListener('click', handleDelegatedClick);
     }
 
     let resizeTimer = null;
     window.addEventListener('resize', () => {
+      tooltipMetrics = null;
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
         const container = document.getElementById('graph-container');
         if (svg && container && container.clientWidth > 0 && container.clientHeight > 0) {
-          svg.attr('viewBox', [0, 0, container.clientWidth, container.clientHeight]);
+          cachedViewport = { width: container.clientWidth, height: container.clientHeight };
+          svg.attr('viewBox', [0, 0, cachedViewport.width, cachedViewport.height]);
           updateSemanticZoom();
         }
       }, 160);
@@ -1875,6 +1989,9 @@ class DashboardGenerator:
     }
 
     function refreshAllViews() {
+      cachedNormalizedRepos = null;
+      cachedNormalizedSource = null;
+      tooltipMetrics = null;
       resetSidebarDrawer();
       renderMetricSummary();
       initGraph();
@@ -1907,24 +2024,102 @@ class DashboardGenerator:
       if (tabId === 'tab-graph' && svg) {
         const container = document.getElementById('graph-container');
         if (container && container.clientWidth > 0 && container.clientHeight > 0) {
-          svg.attr('viewBox', [0, 0, container.clientWidth, container.clientHeight]);
+          cachedViewport = { width: container.clientWidth, height: container.clientHeight };
+          svg.attr('viewBox', [0, 0, cachedViewport.width, cachedViewport.height]);
         }
         updateSemanticZoom();
       }
     }
 
-    function toggleTheme() {
-      const current = document.documentElement.getAttribute('data-theme');
-      const next = current === 'light' ? 'dark' : 'light';
-      document.documentElement.setAttribute('data-theme', next);
-      const btn = document.getElementById('btn-toggle-theme');
-      if (btn) {
-        btn.setAttribute('aria-pressed', next === 'light' ? 'true' : 'false');
-        btn.setAttribute('aria-label', next === 'light' ? 'Switch to dark theme' : 'Switch to light theme');
+    const THEME_STORAGE_KEY = __THEME_STORAGE_KEY_JSON__;
+    const DARK_MEDIA_QUERY = __DARK_MEDIA_QUERY_JSON__;
+    const VALID_THEMES = new Set(['light', 'dark', 'system']);
+    let activeThemePreference = 'system';
+    let themeButtons = [];
+    let systemThemeMediaQuery = null;
+
+    function readStoredThemePreference() {
+      try {
+        const stored = localStorage.getItem(THEME_STORAGE_KEY);
+        if (VALID_THEMES.has(stored)) return stored;
+      } catch (e) {
+        // Storage unavailable in restricted/sandboxed contexts; default to system.
       }
+      return 'system';
+    }
+
+    function persistThemePreference(pref) {
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, pref);
+      } catch (e) {
+        // Ignore QuotaExceededError / SecurityError in private or sandboxed contexts.
+      }
+    }
+
+    function resolveEffectiveTheme(pref) {
+      if (pref === 'light' || pref === 'dark') return pref;
+      const mq = systemThemeMediaQuery || (window.matchMedia ? window.matchMedia(DARK_MEDIA_QUERY) : null);
+      return (mq && mq.matches) ? 'dark' : 'light';
+    }
+
+    function updateThemeButtons(pref) {
+      themeButtons.forEach((btn) => {
+        const isSelected = btn.getAttribute('data-theme') === pref;
+        btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+        if (btn.classList) btn.classList.toggle('active', isSelected);
+      });
+    }
+
+    function applyThemePreference(pref, { persist = true, announce = false } = {}) {
+      const normalized = VALID_THEMES.has(pref) ? pref : 'system';
+      activeThemePreference = normalized;
+      if (persist) {
+        persistThemePreference(normalized);
+      }
+      const effective = resolveEffectiveTheme(normalized);
+      document.documentElement.setAttribute('data-theme', effective);
+      updateThemeButtons(normalized);
       lastScaleApplied = null;
       updateSemanticZoom();
-      showToast('Theme switched to ' + next);
+      if (announce) {
+        showToast(normalized === 'system'
+          ? ('Theme set to system (' + effective + ')')
+          : ('Theme switched to ' + normalized));
+      }
+    }
+
+    function bindSystemThemeListener() {
+      if (!window.matchMedia) return;
+      systemThemeMediaQuery = window.matchMedia(DARK_MEDIA_QUERY);
+      if (!systemThemeMediaQuery) return;
+      const onSystemThemeChange = () => {
+        if (activeThemePreference === 'system') {
+          applyThemePreference('system', { persist: false, announce: false });
+        }
+      };
+      if (typeof systemThemeMediaQuery.addEventListener === 'function') {
+        systemThemeMediaQuery.addEventListener('change', onSystemThemeChange);
+      } else if (typeof systemThemeMediaQuery.addListener === 'function') {
+        systemThemeMediaQuery.addListener(onSystemThemeChange);
+      }
+    }
+
+    function initThemeController() {
+      const selector = document.getElementById('themeSelector');
+      themeButtons = selector
+        ? Array.from(selector.querySelectorAll('.theme-selector-btn[data-theme]'))
+        : [];
+      bindSystemThemeListener();
+
+      const saved = readStoredThemePreference();
+      applyThemePreference(saved, { persist: false, announce: false });
+
+      themeButtons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const targetTheme = btn.getAttribute('data-theme') || 'system';
+          applyThemePreference(targetTheme, { persist: true, announce: true });
+        });
+      });
     }
 
     function showToast(msg) {
@@ -1999,6 +2194,7 @@ class DashboardGenerator:
       const rects = [];
       let queryStamp = 0;
       const seenStamp = [];
+      const cellKey = (cx, cy) => (cx + 32768) * 65536 + (cy + 32768);
 
       function add(rect) {
         const idx = rects.length;
@@ -2010,7 +2206,7 @@ class DashboardGenerator:
         const maxCy = Math.floor(rect.y2 / cellSize);
         for (let cx = minCx; cx <= maxCx; cx++) {
           for (let cy = minCy; cy <= maxCy; cy++) {
-            const key = cx + ',' + cy;
+            const key = cellKey(cx, cy);
             let bucket = cells.get(key);
             if (!bucket) {
               bucket = [];
@@ -2021,7 +2217,28 @@ class DashboardGenerator:
         }
       }
 
-      function measureOverlap(cand, stopOnFirst = false) {
+      function hasOverlap(cand) {
+        queryStamp++;
+        const minCx = Math.floor(cand.x1 / cellSize);
+        const maxCx = Math.floor(cand.x2 / cellSize);
+        const minCy = Math.floor(cand.y1 / cellSize);
+        const maxCy = Math.floor(cand.y2 / cellSize);
+        for (let cx = minCx; cx <= maxCx; cx++) {
+          for (let cy = minCy; cy <= maxCy; cy++) {
+            const bucket = cells.get(cellKey(cx, cy));
+            if (!bucket) continue;
+            for (let i = 0; i < bucket.length; i++) {
+              const idx = bucket[i];
+              if (seenStamp[idx] === queryStamp) continue;
+              seenStamp[idx] = queryStamp;
+              if (rectsOverlap(cand, rects[idx])) return true;
+            }
+          }
+        }
+        return false;
+      }
+
+      function measureOverlap(cand) {
         queryStamp++;
         let collides = false;
         let overlapSum = 0;
@@ -2031,7 +2248,7 @@ class DashboardGenerator:
         const maxCy = Math.floor(cand.y2 / cellSize);
         for (let cx = minCx; cx <= maxCx; cx++) {
           for (let cy = minCy; cy <= maxCy; cy++) {
-            const bucket = cells.get(cx + ',' + cy);
+            const bucket = cells.get(cellKey(cx, cy));
             if (!bucket) continue;
             for (let i = 0; i < bucket.length; i++) {
               const idx = bucket[i];
@@ -2040,7 +2257,6 @@ class DashboardGenerator:
               const other = rects[idx];
               if (rectsOverlap(cand, other)) {
                 collides = true;
-                if (stopOnFirst) return { collides: true, overlapSum: 1 };
                 overlapSum += rectOverlapArea(cand, other);
               }
             }
@@ -2049,7 +2265,7 @@ class DashboardGenerator:
         return { collides, overlapSum };
       }
 
-      return { add, measureOverlap };
+      return { add, hasOverlap, measureOverlap };
     }
 
     function clampVal(v, minV, maxV) {
@@ -2084,26 +2300,17 @@ class DashboardGenerator:
       return ox * oy;
     }
 
-    function computeClusterCenters(clusters, nodes, links, width, height, spacingMult) {
+    function computeClusterCenters(nodes, links, width, height, spacingMult) {
       const nodeCountByCluster = {};
       nodes.forEach(n => {
         const cid = n.cluster_id || 'general';
         nodeCountByCluster[cid] = (nodeCountByCluster[cid] || 0) + 1;
       });
 
-      const activeIds = Object.keys(nodeCountByCluster);
-      const clusterMetaMap = {};
-      (clusters || []).forEach(c => { clusterMetaMap[c.id] = c; });
-
-      const activeClusters = activeIds.map(id => {
-        const meta = clusterMetaMap[id] || {};
-        return {
-          id,
-          name: meta.name || (nodes.find(n => n.cluster_id === id) || {}).cluster_name || id,
-          color: sanitizeColor(meta.color || (nodes.find(n => n.cluster_id === id) || {}).cluster_color, '#3B82F6'),
-          count: nodeCountByCluster[id] || 1
-        };
-      });
+      const activeClusters = Object.keys(nodeCountByCluster).map(id => ({
+        id,
+        count: nodeCountByCluster[id] || 1
+      }));
 
       const centers = {};
       const cCount = activeClusters.length;
@@ -2273,6 +2480,14 @@ class DashboardGenerator:
         if (n.name !== undefined && !nodeByName.has(n.name)) {
           nodeByName.set(n.name, n);
         }
+        n._searchBlob = [
+          n.name || '',
+          n.description || '',
+          n.primary_language || '',
+          (n.topics || []).join(' '),
+          (n.tech_stack || []).join(' ')
+        ].join('\n').toLowerCase();
+        n._isDimmed = false;
       });
 
       const dirSet = new Set();
@@ -2306,8 +2521,7 @@ class DashboardGenerator:
     function initGraph() {
       const container = document.getElementById('graph-container');
       if (!container || typeof d3 === 'undefined') return;
-      const width = container.clientWidth || 900;
-      const height = container.clientHeight || 660;
+      const { width, height } = getGraphViewportSize();
 
       if (simulation) simulation.stop();
       // Preserve accessible <title> and <desc> inside SVG
@@ -2318,6 +2532,7 @@ class DashboardGenerator:
       currentZoomTransform = d3.zoomIdentity;
       lastScaleApplied = null;
       lastFocusKey = null;
+      lastFocusedIds = new Set();
       linkPathsScale = null;
       hoveredNodeId = null;
 
@@ -2372,7 +2587,7 @@ class DashboardGenerator:
       gNodeLabels = g.append('g').attr('class', 'node-labels-layer');
 
       const spacingMult = getSpacingMultiplier();
-      const layoutInfo = computeClusterCenters(KB_DATA.clusters || [], rawNodes, rawLinks, width, height, spacingMult);
+      const layoutInfo = computeClusterCenters(rawNodes, rawLinks, width, height, spacingMult);
       activeClusterCenters = layoutInfo.centers;
       layoutBaseRadius = layoutInfo.baseRadius;
       seedNodePositions(rawNodes, activeClusterCenters, spacingMult);
@@ -2426,22 +2641,34 @@ class DashboardGenerator:
         .attr('class', 'node-circle')
         .attr('r', d => getNodeBaseRadius(d))
         .attr('fill', d => sanitizeColor(d.cluster_color, '#3B82F6'))
-        .attr('stroke', d => d.is_hub ? 'var(--graph-hub-stroke)' : 'var(--graph-node-stroke)');
+        .attr('stroke', d => d.is_hub ? 'var(--graph-hub-stroke)' : 'var(--graph-node-stroke)')
+        .each(function(d) { d._circleEl = this; });
 
       nodeLabelElements = gNodeLabels.selectAll('g')
         .data(rawNodes)
         .enter().append('g')
-        .attr('class', 'node-label-group');
+        .attr('class', 'node-label-group')
+        .each(function(d) {
+          d._labelGroupEl = this;
+          d._labelVisible = null;
+          d._lastLabelText = null;
+          d._labelBgVisible = false;
+        });
 
       nodeLabelElements.append('rect')
         .attr('class', 'node-label-bg')
         .attr('rx', 4)
         .attr('ry', 4)
-        .style('display', 'none');
+        .style('display', 'none')
+        .each(function(d) { d._labelBgEl = this; });
 
       nodeLabelElements.append('text')
         .attr('class', 'node-label-text')
-        .text(d => d.name || '');
+        .text(d => d.name || '')
+        .each(function(d) {
+          d._labelTextEl = this;
+          d._lastLabelText = d.name || '';
+        });
 
       simulation.stop();
       for (let i = 0; i < 120; i++) {
@@ -2488,12 +2715,10 @@ class DashboardGenerator:
 
     function recomputeGraphSpacing() {
       if (!rawNodes || rawNodes.length === 0 || !simulation) return;
-      const container = document.getElementById('graph-container');
-      const width = container ? (container.clientWidth || 900) : 900;
-      const height = container ? (container.clientHeight || 700) : 700;
+      const { width, height } = getGraphViewportSize();
       const spacingMult = getSpacingMultiplier();
 
-      const layoutInfo = computeClusterCenters(KB_DATA.clusters || [], rawNodes, rawLinks, width, height, spacingMult);
+      const layoutInfo = computeClusterCenters(rawNodes, rawLinks, width, height, spacingMult);
       activeClusterCenters = layoutInfo.centers;
       layoutBaseRadius = layoutInfo.baseRadius;
 
@@ -2582,6 +2807,12 @@ class DashboardGenerator:
       });
     }
 
+    function isClusterDimmed(clusterId, spotlightClusters = null) {
+      if (spotlightClusters) return !spotlightClusters.has(clusterId);
+      if (activeMatrixPair) return clusterId !== activeMatrixPair.src && clusterId !== activeMatrixPair.tgt;
+      return activeClusterFilter !== 'all' && clusterId !== activeClusterFilter;
+    }
+
     function updateClusterRegions() {
       if (!gClusters || !rawNodes || rawNodes.length === 0) return;
 
@@ -2654,6 +2885,8 @@ class DashboardGenerator:
 
       enter.append('path')
         .attr('class', 'cluster-hull')
+        .attr('fill', d => d.color)
+        .attr('stroke', d => d.color)
         .on('click', (event, d) => {
           event.stopPropagation();
           zoomToCluster(d.id, true);
@@ -2661,26 +2894,23 @@ class DashboardGenerator:
 
       enter.append('text')
         .attr('class', 'cluster-title')
+        .attr('text-anchor', 'middle')
+        .text(d => String(d.name || '').toUpperCase())
         .on('click', (event, d) => {
           event.stopPropagation();
           zoomToCluster(d.id, true);
         });
 
-      const merged = enter.merge(groups);
-      merged.classed('dimmed', d => {
-        if (activeMatrixPair) {
-          return d.id !== activeMatrixPair.src && d.id !== activeMatrixPair.tgt;
-        }
-        return activeClusterFilter !== 'all' && d.id !== activeClusterFilter;
+      enter.each(function() {
+        this._hullEl = this.querySelector('path.cluster-hull');
+        this._titleEl = this.querySelector('text.cluster-title');
       });
 
-      merged.select('path.cluster-hull')
-        .attr('d', d => d.pathD)
-        .attr('fill', d => d.color)
-        .attr('stroke', d => d.color);
-
-      merged.select('text.cluster-title')
-        .text(d => String(d.name || '').toUpperCase());
+      const merged = enter.merge(groups);
+      merged.each(function(d) {
+        this.classList.toggle('dimmed', isClusterDimmed(d.id));
+        if (this._hullEl) this._hullEl.setAttribute('d', d.pathD);
+      });
 
       groups.exit().remove();
     }
@@ -2693,25 +2923,26 @@ class DashboardGenerator:
       });
     }
 
+    function applyCircleStrokeWidth(d, strokeScale, isFocus) {
+      if (!d || !d._circleEl) return;
+      const baseWidth = isFocus ? 3.2 : (d.is_hub ? 2.2 : 1.6);
+      d._circleEl.style.strokeWidth = (baseWidth * strokeScale) + 'px';
+    }
+
     function updateGraphStrokeScales(k, strokeScale, focusKey) {
       const scaleChanged = k !== lastScaleApplied;
       const focusChanged = focusKey !== lastFocusKey;
 
-      if (scaleChanged || focusChanged) {
-        const circles = nodeElements.select('circle.node-circle');
-        if (scaleChanged) {
-          circles.attr('r', d => getNodeWorldRadius(d, k));
-        }
-        circles.style('stroke-width', d => {
-          const idStr = String(d.id);
-          const isFocus = (selectedNodeId !== null && idStr === String(selectedNodeId)) ||
-                          (hoveredNodeId !== null && idStr === String(hoveredNodeId));
-          const baseWidth = isFocus ? 3.2 : (d.is_hub ? 2.2 : 1.6);
-          return (baseWidth * strokeScale) + 'px';
-        });
-      }
+      const currentFocusedIds = new Set();
+      if (selectedNodeId !== null) currentFocusedIds.add(String(selectedNodeId));
+      if (hoveredNodeId !== null) currentFocusedIds.add(String(hoveredNodeId));
 
       if (scaleChanged) {
+        rawNodes.forEach(d => {
+          if (!d._circleEl) return;
+          d._circleEl.setAttribute('r', String(getNodeWorldRadius(d, k)));
+          applyCircleStrokeWidth(d, strokeScale, currentFocusedIds.has(String(d.id)));
+        });
         if (linkElements) {
           linkElements.style('stroke-width', d => {
             const base = isWeakLink(d) ? 1.1 : Math.min(2.2, Math.max(1.3, (d.weight || 1.2) * 0.85));
@@ -2724,6 +2955,17 @@ class DashboardGenerator:
             .attr('markerWidth', markerSize)
             .attr('markerHeight', markerSize);
         }
+      } else if (focusChanged) {
+        lastFocusedIds.forEach(idStr => {
+          if (!currentFocusedIds.has(idStr)) {
+            applyCircleStrokeWidth(nodeById.get(idStr), strokeScale, false);
+          }
+        });
+        currentFocusedIds.forEach(idStr => {
+          if (!lastFocusedIds.has(idStr)) {
+            applyCircleStrokeWidth(nodeById.get(idStr), strokeScale, true);
+          }
+        });
       }
 
       const pathK = Math.max(currentZoomTransform.k || 1, 0.1);
@@ -2732,6 +2974,7 @@ class DashboardGenerator:
       }
       lastScaleApplied = k;
       lastFocusKey = focusKey;
+      lastFocusedIds = currentFocusedIds;
     }
 
     function layoutClusterTitles(k, tx, ty, viewW, strokeScale, occupiedGrid) {
@@ -2739,9 +2982,10 @@ class DashboardGenerator:
       const clusterLabelScreenFont = clampVal(9.2 + (k - 0.5) * 1.4, 8.8, 11.2);
       const clusterLabelWorldFont = clusterLabelScreenFont / k;
       const clusterTitleOpacity = k > 2.35 ? 0.25 : 0.86;
+      const hullStrokeWidth = (1.25 * strokeScale) + 'px';
 
       gClusters.selectAll('g.cluster-zone').each(function(d) {
-        const isDimmed = d3.select(this).classed('dimmed');
+        const isDimmed = this.classList.contains('dimmed');
         const offsetWorld = 12 / k;
         const estW = String(d.name || '').length * clusterLabelScreenFont * 0.62 + 8;
         const estH = clusterLabelScreenFont + 6;
@@ -2755,15 +2999,15 @@ class DashboardGenerator:
           ? (d.hullMinY - offsetWorld)
           : (d.hullMaxY + offsetWorld + clusterLabelWorldFont * 0.85);
 
-        d3.select(this).select('path.cluster-hull')
-          .style('stroke-width', (1.25 * strokeScale) + 'px');
-
-        d3.select(this).select('text.cluster-title')
-          .attr('x', lx)
-          .attr('y', ly)
-          .attr('text-anchor', 'middle')
-          .style('font-size', clusterLabelWorldFont + 'px')
-          .style('opacity', isDimmed ? 0.08 : clusterTitleOpacity);
+        if (this._hullEl) {
+          this._hullEl.style.strokeWidth = hullStrokeWidth;
+        }
+        if (this._titleEl) {
+          this._titleEl.setAttribute('x', lx);
+          this._titleEl.setAttribute('y', ly);
+          this._titleEl.style.fontSize = clusterLabelWorldFont + 'px';
+          this._titleEl.style.opacity = isDimmed ? 0.08 : clusterTitleOpacity;
+        }
 
         if (!isDimmed && clusterTitleOpacity > 0.3) {
           const sy = ly * k + ty;
@@ -2818,7 +3062,7 @@ class DashboardGenerator:
 
       for (const dir of order) {
         const cand = candidates[dir];
-        const { collides, overlapSum } = occupiedGrid.measureOverlap(cand, false);
+        const { collides, overlapSum } = occupiedGrid.measureOverlap(cand);
         const inBounds = cand.x1 >= 6 && cand.x2 <= viewW - 6 && cand.y1 >= 6 && cand.y2 <= viewH - 6;
         if (!collides) {
           if (inBounds) {
@@ -2834,34 +3078,50 @@ class DashboardGenerator:
       }
       return {
         chosen: chosen || fallbackInBounds,
-        minOverlapChoice: minOverlapChoice || candidates[order[0]],
+        minOverlapChoice,
         estW,
         estH
       };
     }
 
     function applyNodeLabelPlacements(placements, k, haloWorldWidth) {
-      nodeLabelElements.each(function(d) {
-        const p = placements.get(String(d.id));
-        const group = d3.select(this);
-        const textEl = group.select('text.node-label-text');
-        const bgEl = group.select('rect.node-label-bg');
+      const haloStroke = haloWorldWidth + 'px';
+      const bgRadius = String(4 / k);
+      const bgStroke = (1 / k) + 'px';
 
+      rawNodes.forEach(d => {
+        const groupEl = d._labelGroupEl;
+        const textEl = d._labelTextEl;
+        const bgEl = d._labelBgEl;
+        if (!groupEl || !textEl || !bgEl) return;
+
+        const p = placements.get(String(d.id));
         if (!p || !p.visible) {
-          group.style('opacity', 0);
-          bgEl.style('display', 'none');
+          if (d._labelVisible !== false) {
+            groupEl.style.opacity = '0';
+            d._labelVisible = false;
+          }
+          if (d._labelBgVisible) {
+            bgEl.style.display = 'none';
+            d._labelBgVisible = false;
+          }
           return;
         }
 
-        group.style('opacity', 1);
-        textEl
-          .text(p.text)
-          .attr('x', p.dx)
-          .attr('y', p.dy)
-          .attr('text-anchor', p.anchor)
-          .style('font-size', p.fontWorld + 'px')
-          .style('stroke-width', haloWorldWidth + 'px')
-          .style('font-weight', (p.isPrimaryFocus || d.is_hub) ? '600' : '500');
+        if (d._labelVisible !== true) {
+          groupEl.style.opacity = '1';
+          d._labelVisible = true;
+        }
+        if (d._lastLabelText !== p.text) {
+          textEl.textContent = p.text;
+          d._lastLabelText = p.text;
+        }
+        textEl.setAttribute('x', p.dx);
+        textEl.setAttribute('y', p.dy);
+        textEl.setAttribute('text-anchor', p.anchor);
+        textEl.style.fontSize = p.fontWorld + 'px';
+        textEl.style.strokeWidth = haloStroke;
+        textEl.style.fontWeight = (p.isPrimaryFocus || d.is_hub) ? '600' : '500';
 
         if (p.isPrimaryFocus) {
           const padX = 5 / k;
@@ -2872,32 +3132,39 @@ class DashboardGenerator:
           if (p.anchor === 'start') bx = p.dx - padX;
           else if (p.anchor === 'end') bx = p.dx - boxW + padX;
           const by = p.dy - p.fontWorld * 0.85 - padY * 0.6;
-          bgEl
-            .style('display', 'block')
-            .attr('x', bx)
-            .attr('y', by)
-            .attr('width', boxW)
-            .attr('height', boxH)
-            .attr('rx', 4 / k)
-            .attr('ry', 4 / k)
-            .style('stroke-width', (1 / k) + 'px');
-          group.raise();
-        } else {
-          bgEl.style('display', 'none');
+          bgEl.style.display = 'block';
+          bgEl.setAttribute('x', bx);
+          bgEl.setAttribute('y', by);
+          bgEl.setAttribute('width', boxW);
+          bgEl.setAttribute('height', boxH);
+          bgEl.setAttribute('rx', bgRadius);
+          bgEl.setAttribute('ry', bgRadius);
+          bgEl.style.strokeWidth = bgStroke;
+          d._labelBgVisible = true;
+          if (groupEl.parentNode) groupEl.parentNode.appendChild(groupEl);
+        } else if (d._labelBgVisible) {
+          bgEl.style.display = 'none';
+          d._labelBgVisible = false;
         }
       });
     }
 
+    function getLabelDirectionOrder(vx, vy) {
+      if (Math.abs(vx) > Math.abs(vy) * 1.15) {
+        return vx >= 0 ? ['right', 'below', 'above', 'left'] : ['left', 'below', 'above', 'right'];
+      }
+      return vy >= 0 ? ['below', 'right', 'left', 'above'] : ['above', 'right', 'left', 'below'];
+    }
+
     function updateSemanticZoom() {
       if (!nodeElements || !nodeLabelElements) return;
-      const t = currentZoomTransform || (typeof d3 !== 'undefined' ? d3.zoomIdentity : { k: 1, x: 0, y: 0 });
+      const t = currentZoomTransform;
       const k = Math.max(t.k || 1, 0.08);
       const tx = t.x || 0;
       const ty = t.y || 0;
 
-      const container = document.getElementById('graph-container');
-      const viewW = container ? (container.clientWidth || 900) : 900;
-      const viewH = container ? (container.clientHeight || 660) : 660;
+      const viewW = cachedViewport.width;
+      const viewH = cachedViewport.height;
 
       const zoomBadge = document.getElementById('graph-zoom-level');
       if (zoomBadge) {
@@ -2917,22 +3184,17 @@ class DashboardGenerator:
       let focusId = null;
       if (hoveredNodeId !== null) focusId = String(hoveredNodeId);
       else if (selectedNodeId !== null) focusId = String(selectedNodeId);
-      const focusNeighbors = focusId ? getNeighborIdSet(focusId) : new Set();
+      const focusNeighbors = focusId ? getNeighborIdSet(focusId) : EMPTY_SET;
 
       let gSumX = 0, gSumY = 0, gCount = 0;
-      rawNodes.forEach(n => {
-        if (n.x !== undefined && n.y !== undefined) {
-          gSumX += n.x;
-          gSumY += n.y;
+      const nodeScreenMeta = new Map();
+      rawNodes.forEach(d => {
+        if (d.x !== undefined && d.y !== undefined) {
+          gSumX += d.x;
+          gSumY += d.y;
           gCount++;
         }
-      });
-      const graphMidX = gCount > 0 ? gSumX / gCount : 0;
-      const graphMidY = gCount > 0 ? gSumY / gCount : 0;
-
-      const nodeScreenMeta = new Map();
-      nodeElements.each(function(d) {
-        const isDimmed = d3.select(this).classed('dimmed');
+        const isDimmed = Boolean(d._isDimmed);
         const sx = (d.x || 0) * k + tx;
         const sy = (d.y || 0) * k + ty;
         const rScreen = getNodeWorldRadius(d, k) * k;
@@ -2947,6 +3209,8 @@ class DashboardGenerator:
           });
         }
       });
+      const graphMidX = gCount > 0 ? gSumX / gCount : 0;
+      const graphMidY = gCount > 0 ? gSumY / gCount : 0;
 
       const prioritized = rawNodes
         .map(d => ({ d, priority: getLabelPriority(d, focusId, focusNeighbors) }))
@@ -2974,15 +3238,7 @@ class DashboardGenerator:
 
         const rawName = String(d.name || '');
         const labelFontScreen = isPrimaryFocus ? Math.min(screenFont + 1.2, 14.5) : screenFont;
-
-        const vx = (d.x || 0) - graphMidX;
-        const vy = (d.y || 0) - graphMidY;
-        let order;
-        if (Math.abs(vx) > Math.abs(vy) * 1.15) {
-          order = vx >= 0 ? ['right', 'below', 'above', 'left'] : ['left', 'below', 'above', 'right'];
-        } else {
-          order = vy >= 0 ? ['below', 'right', 'left', 'above'] : ['above', 'right', 'left', 'below'];
-        }
+        const order = getLabelDirectionOrder((d.x || 0) - graphMidX, (d.y || 0) - graphMidY);
 
         let finalText = rawName;
         let result = findBestLabelCandidate(meta, rawName, labelFontScreen, order, k, viewW, viewH, occupiedGrid);
@@ -3032,8 +3288,7 @@ class DashboardGenerator:
     }
 
     function getNeighborIdSet(targetIdStr) {
-      const cached = neighborsById.get(String(targetIdStr));
-      return cached ? new Set(cached) : new Set();
+      return neighborsById.get(String(targetIdStr)) || EMPTY_SET;
     }
 
     function renderActiveEdgeLabels(focusId, k, tx, ty, occupiedGrid) {
@@ -3071,12 +3326,8 @@ class DashboardGenerator:
         let chosenPos = null;
         for (const t of tCandidates) {
           const mt = 1 - t;
-          const wx = l._p0x !== undefined
-            ? (mt * mt * l._p0x + 2 * mt * t * l._cx + t * t * l._p2x)
-            : l._midX;
-          const wy = l._p0y !== undefined
-            ? (mt * mt * l._p0y + 2 * mt * t * l._cy + t * t * l._p2y)
-            : l._midY;
+          const wx = mt * mt * l._p0x + 2 * mt * t * l._cx + t * t * l._p2x;
+          const wy = mt * mt * l._p0y + 2 * mt * t * l._cy + t * t * l._p2y;
           const sx = wx * k + (tx || 0);
           const sy = wy * k + (ty || 0);
           const rect = {
@@ -3085,7 +3336,7 @@ class DashboardGenerator:
             x2: sx + wScreen / 2 + 2,
             y2: sy + hScreen / 2 + 2
           };
-          if (!occupiedGrid.measureOverlap(rect, true).collides) {
+          if (!occupiedGrid.hasOverlap(rect)) {
             chosenPos = { wx, wy, rect };
             break;
           }
@@ -3133,6 +3384,31 @@ class DashboardGenerator:
       items.exit().remove();
     }
 
+    function isNodeDimmed(d, idStr, spotlightId, spotlightNeighbors) {
+      if (spotlightId) return idStr !== spotlightId && !spotlightNeighbors.has(idStr);
+      if (activeMatrixPair) return d.cluster_id !== activeMatrixPair.src && d.cluster_id !== activeMatrixPair.tgt;
+      if (activeClusterFilter !== 'all' && d.cluster_id !== activeClusterFilter) return true;
+      if (activeSearchQuery) return !(d._searchBlob || '').includes(activeSearchQuery);
+      return false;
+    }
+
+    function isLinkDimmed(l, sId, tId, spotlightId, connectedToFocus, dimmedNodeIds) {
+      if (!matchesEdgeFilter(l)) return true;
+      if (spotlightId) return !connectedToFocus;
+      const srcCluster = l.source.cluster_id || l.source_cluster;
+      const tgtCluster = l.target.cluster_id || l.target_cluster;
+      if (activeMatrixPair) {
+        return !(
+          (srcCluster === activeMatrixPair.src && tgtCluster === activeMatrixPair.tgt) ||
+          (srcCluster === activeMatrixPair.tgt && tgtCluster === activeMatrixPair.src)
+        );
+      }
+      if (activeClusterFilter !== 'all' && srcCluster !== activeClusterFilter && tgtCluster !== activeClusterFilter) {
+        return true;
+      }
+      return Boolean(activeSearchQuery && dimmedNodeIds.has(sId) && dimmedNodeIds.has(tId));
+    }
+
     function refreshGraphHighlights() {
       if (!nodeElements || !linkElements) return;
 
@@ -3142,79 +3418,46 @@ class DashboardGenerator:
       const spotlightNeighbors = spotlightId ? getNeighborIdSet(spotlightId) : null;
       const dimmedNodeIds = new Set();
 
-      nodeElements
-        .classed('active', d => selectIdStr !== null && String(d.id) === selectIdStr)
-        .classed('hovered', d => hoverIdStr !== null && String(d.id) === hoverIdStr)
-        .classed('dimmed', d => {
-          const idStr = String(d.id);
-          let isDimmed = false;
-          if (spotlightId) {
-            isDimmed = idStr !== spotlightId && !spotlightNeighbors.has(idStr);
-          } else if (activeMatrixPair) {
-            isDimmed = d.cluster_id !== activeMatrixPair.src && d.cluster_id !== activeMatrixPair.tgt;
-          } else if (activeClusterFilter !== 'all' && d.cluster_id !== activeClusterFilter) {
-            isDimmed = true;
-          } else if (activeSearchQuery) {
-            const match = (d.name || '').toLowerCase().includes(activeSearchQuery) ||
-              (d.description || '').toLowerCase().includes(activeSearchQuery) ||
-              (d.primary_language || '').toLowerCase().includes(activeSearchQuery) ||
-              (d.topics || []).some(t => String(t).toLowerCase().includes(activeSearchQuery)) ||
-              (d.tech_stack || []).some(t => String(t).toLowerCase().includes(activeSearchQuery));
-            if (!match) isDimmed = true;
-          }
-          if (isDimmed) dimmedNodeIds.add(idStr);
-          return isDimmed;
-        });
+      nodeElements.each(function(d) {
+        const idStr = String(d.id);
+        const dimmed = isNodeDimmed(d, idStr, spotlightId, spotlightNeighbors);
+        d._isDimmed = dimmed;
+        if (dimmed) dimmedNodeIds.add(idStr);
+        this.classList.toggle('active', selectIdStr !== null && idStr === selectIdStr);
+        this.classList.toggle('hovered', hoverIdStr !== null && idStr === hoverIdStr);
+        this.classList.toggle('dimmed', dimmed);
+      });
 
       const activeFocusId = hoverIdStr || selectIdStr;
       linkElements.each(function(l) {
         const sId = getEndpointId(l.source);
         const tId = getEndpointId(l.target);
-        const srcCluster = l.source.cluster_id || l.source_cluster;
-        const tgtCluster = l.target.cluster_id || l.target_cluster;
-
         const connectedToFocus = activeFocusId !== null && (sId === activeFocusId || tId === activeFocusId);
-        let dimmed = false;
-
-        if (spotlightId) {
-          dimmed = !connectedToFocus;
-        } else if (activeMatrixPair) {
-          const match = (srcCluster === activeMatrixPair.src && tgtCluster === activeMatrixPair.tgt) ||
-                        (srcCluster === activeMatrixPair.tgt && tgtCluster === activeMatrixPair.src);
-          dimmed = !match;
-        } else {
-          if (activeClusterFilter !== 'all' && srcCluster !== activeClusterFilter && tgtCluster !== activeClusterFilter) {
-            dimmed = true;
-          }
-          if (activeSearchQuery && dimmedNodeIds.has(sId) && dimmedNodeIds.has(tId)) {
-            dimmed = true;
-          }
-        }
-
-        if (!matchesEdgeFilter(l)) dimmed = true;
-
+        const dimmed = isLinkDimmed(l, sId, tId, spotlightId, connectedToFocus, dimmedNodeIds);
         const isHighlighted = connectedToFocus && !dimmed;
-        d3.select(this)
-          .classed('dimmed', dimmed)
-          .classed('highlighted', isHighlighted)
-          .attr('marker-end', getLinkMarkerUrl(l, isHighlighted));
+
+        this.classList.toggle('dimmed', dimmed);
+        this.classList.toggle('highlighted', isHighlighted);
+        const markerUrl = getLinkMarkerUrl(l, isHighlighted);
+        if (l._lastMarkerUrl !== markerUrl) {
+          this.setAttribute('marker-end', markerUrl);
+          l._lastMarkerUrl = markerUrl;
+        }
       });
 
       if (gClusters) {
         let spotlightClusters = null;
         if (spotlightId) {
           spotlightClusters = new Set();
-          (rawNodes || []).forEach(n => {
-            const idStr = String(n.id);
-            if (idStr === spotlightId || (spotlightNeighbors && spotlightNeighbors.has(idStr))) {
-              spotlightClusters.add(n.cluster_id);
-            }
+          const focusNode = nodeById.get(spotlightId);
+          if (focusNode) spotlightClusters.add(focusNode.cluster_id);
+          spotlightNeighbors.forEach(nid => {
+            const nb = nodeById.get(nid);
+            if (nb) spotlightClusters.add(nb.cluster_id);
           });
         }
-        gClusters.selectAll('g.cluster-zone').classed('dimmed', d => {
-          if (spotlightClusters) return !spotlightClusters.has(d.id);
-          if (activeMatrixPair) return d.id !== activeMatrixPair.src && d.id !== activeMatrixPair.tgt;
-          return activeClusterFilter !== 'all' && d.id !== activeClusterFilter;
+        gClusters.selectAll('g.cluster-zone').each(function(d) {
+          this.classList.toggle('dimmed', isClusterDimmed(d.id, spotlightClusters));
         });
       }
 
@@ -3225,8 +3468,7 @@ class DashboardGenerator:
       if (!nodesList || nodesList.length === 0 || !svg || !d3Zoom) return;
       const container = document.getElementById('graph-container');
       if (!container) return;
-      const width = container.clientWidth || 900;
-      const height = container.clientHeight || 660;
+      const { width, height } = getGraphViewportSize();
       const controlsEl = container.querySelector('.graph-controls');
       const controlsHeight = controlsEl ? controlsEl.offsetHeight : 42;
 
@@ -3288,10 +3530,6 @@ class DashboardGenerator:
       frameNodes(clusterNodes, { animate, duration, minScale: 0.45, maxScale: 1.75, nodeMargin: 85 });
     }
 
-    function zoomToNodes(nodesList, animate = true, duration = 650) {
-      frameNodes(nodesList, { animate, duration, minScale: 0.25, maxScale: 1.55, nodeMargin: 75 });
-    }
-
     function zoomGraphBy(factor) {
       if (!svg || !d3Zoom) return;
       if (prefersReducedMotion()) {
@@ -3302,12 +3540,9 @@ class DashboardGenerator:
     }
 
     function positionTooltip(event) {
-      const tooltip = document.getElementById('graph-tooltip');
-      const container = document.getElementById('graph-container');
-      if (!tooltip || !container) return;
-      const rect = container.getBoundingClientRect();
-      const tipW = tooltip.offsetWidth || 240;
-      const tipH = tooltip.offsetHeight || 100;
+      const metrics = tooltipMetrics;
+      if (!metrics) return;
+      const { tooltip, rect, tipW, tipH } = metrics;
       let left = event.clientX - rect.left + 16;
       let top = event.clientY - rect.top - 12;
       if (left + tipW > rect.width - 12) left = Math.max(12, event.clientX - rect.left - tipW - 16);
@@ -3322,7 +3557,8 @@ class DashboardGenerator:
       refreshGraphHighlights();
 
       const tooltip = document.getElementById('graph-tooltip');
-      if (!tooltip) return;
+      const container = document.getElementById('graph-container');
+      if (!tooltip || !container) return;
       tooltip.style.display = 'block';
       tooltip.innerHTML = `
         <div style="font-weight: 700; color: var(--tooltip-title); margin-bottom: 2px;">${escapeHtml(d.name)}</div>
@@ -3330,11 +3566,18 @@ class DashboardGenerator:
         <div style="font-size: 0.78rem; line-height: 1.35;">${escapeHtml(d.description || 'No description')}</div>
         <div style="margin-top: 6px; font-size: 0.74rem; color: var(--text-dim);">Connections: ${escapeHtml(d.total_degree || 0)} | ${escapeHtml(d.primary_language || 'Other')}</div>
       `;
+      tooltipMetrics = {
+        tooltip,
+        rect: container.getBoundingClientRect(),
+        tipW: tooltip.offsetWidth || 240,
+        tipH: tooltip.offsetHeight || 100
+      };
       positionTooltip(event);
     }
 
     function handleNodeMouseOut() {
       hoveredNodeId = null;
+      tooltipMetrics = null;
       refreshGraphHighlights();
       const tooltip = document.getElementById('graph-tooltip');
       if (tooltip) tooltip.style.display = 'none';
@@ -3379,7 +3622,7 @@ class DashboardGenerator:
 
       const safeUrl = sanitizeUrl(node.html_url);
       const repoLinkHtml = safeUrl !== '#'
-        ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="ext-link" style="font-size: 0.82rem;">View on GitHub<span class="sr-only"> (opens in new tab)</span></a>`
+        ? `<div style="font-size: 0.82rem;">${renderSafeLinkHtml(safeUrl, 'View on GitHub')}</div>`
         : '<span style="font-size: 0.8rem; color: var(--text-dim);">Repository URL unavailable</span>';
 
       sidebar.innerHTML = `
@@ -3437,9 +3680,7 @@ class DashboardGenerator:
       selectNode(nodeId);
       const node = findGraphNode(nodeId);
       if (node && node.x !== undefined && node.y !== undefined && svg && d3Zoom) {
-        const container = document.getElementById('graph-container');
-        const width = container.clientWidth || 900;
-        const height = container.clientHeight || 700;
+        const { width, height } = getGraphViewportSize();
         const transform = d3.zoomIdentity
           .translate(width / 2, height / 2)
           .scale(1.45)
@@ -3464,7 +3705,7 @@ class DashboardGenerator:
       refreshGraphHighlights();
 
       const cellNodes = rawNodes.filter(d => d.cluster_id === srcClusterId || d.cluster_id === tgtClusterId);
-      zoomToNodes(cellNodes, true);
+      frameNodes(cellNodes, { animate: true, duration: 650, minScale: 0.25, maxScale: 1.55, nodeMargin: 75 });
       showToast(`Filtered and focused on ${srcClusterId} -> ${tgtClusterId}`);
     }
 
@@ -3477,111 +3718,100 @@ class DashboardGenerator:
       }
     }
 
-    function scoreRepoForQuery(repo, queryLower, searchTerms, termRegexMap) {
+    function getNormalizedReposForMatcher(repos) {
+      if (cachedNormalizedRepos && cachedNormalizedSource === repos) {
+        return cachedNormalizedRepos;
+      }
+      cachedNormalizedSource = repos;
+      cachedNormalizedRepos = repos.map(repo => {
+        const name = (repo.name || '').toLowerCase();
+        return {
+          repo,
+          name,
+          desc: (repo.description || '').toLowerCase(),
+          readme: (repo.readme_summary || '').toLowerCase(),
+          lang: (repo.primary_language || '').toLowerCase(),
+          topics: new Set((repo.topics || []).map(t => String(t).toLowerCase())),
+          tech: new Set((repo.tech_stack || []).map(t => String(t).toLowerCase())),
+          cluster: (repo.cluster_name || '').toLowerCase(),
+          nameParts: new Set([...name.split('-'), ...name.split('_'), name])
+        };
+      });
+      return cachedNormalizedRepos;
+    }
+
+    function scoreRepoForQuery(norm, queryLower, searchTerms, termRegexMap, synRegexMap) {
       let score = 0.0;
       const reasons = [];
       let matchedSpecific = 0;
 
-      const name = (repo.name || '').toLowerCase();
-      const desc = (repo.description || '').toLowerCase();
-      const readme = (repo.readme_summary || '').toLowerCase();
-      const lang = (repo.primary_language || '').toLowerCase();
-      const topics = new Set((repo.topics || []).map(t => String(t).toLowerCase()));
-      const tech = new Set((repo.tech_stack || []).map(t => String(t).toLowerCase()));
-      const cluster = (repo.cluster_name || '').toLowerCase();
-
-      if (queryLower.length > 5 && (desc.includes(queryLower) || name.includes(queryLower))) {
+      if (queryLower.length > 5 && (norm.desc.includes(queryLower) || norm.name.includes(queryLower))) {
         score += 8.0;
         reasons.push('Exact phrase match in repository description or title');
       }
-
-      const nameParts = new Set([...name.split('-'), ...name.split('_'), name]);
 
       searchTerms.forEach(term => {
         const isGen = GENERIC_TERMS.has(term);
         const synonyms = SYNONYMS[term] || [];
         let matched = false;
 
-        if (nameParts.has(term)) {
-          score += isGen ? 2.0 : 6.0;
-          reasons.push(`Repository name includes '${term}'`);
+        const addHit = (pts, reason) => {
+          score += pts;
+          reasons.push(reason);
           matched = true;
-        } else {
-          const nameSyn = synonyms.find(syn => nameParts.has(syn));
-          if (nameSyn) {
-            score += isGen ? 1.5 : 5.0;
-            reasons.push(`Repository name matches '${nameSyn}' (related to '${term}')`);
-            matched = true;
-          } else if (term.length >= 3 && name.includes(term)) {
-            score += isGen ? 1.0 : 3.5;
-            reasons.push(`Repository name contains '${term}'`);
-            matched = true;
+        };
+
+        const scoreSetField = (fieldSet, exactPts, synPts, exactPrefix, synPrefix) => {
+          if (fieldSet.has(term)) {
+            addHit(exactPts, `${exactPrefix} '${term}'`);
+            return true;
+          }
+          const syn = synonyms.find(s => fieldSet.has(s));
+          if (syn) {
+            addHit(synPts, `${synPrefix} '${syn}' (related to '${term}')`);
+            return true;
+          }
+          return false;
+        };
+
+        if (!scoreSetField(norm.nameParts, isGen ? 2.0 : 6.0, isGen ? 1.5 : 5.0, 'Repository name includes', 'Repository name matches')) {
+          if (term.length >= 3 && norm.name.includes(term)) {
+            addHit(isGen ? 1.0 : 3.5, `Repository name contains '${term}'`);
           }
         }
+        scoreSetField(norm.topics, isGen ? 1.5 : 5.0, isGen ? 1.0 : 4.0, 'Topic tag matches', 'Topic tag matches');
+        scoreSetField(norm.tech, isGen ? 1.5 : 4.0, isGen ? 1.0 : 3.5, 'Tech stack includes', 'Tech stack includes');
 
-        if (topics.has(term)) {
-          score += isGen ? 1.5 : 5.0;
-          reasons.push(`Topic tag matches '${term}'`);
-          matched = true;
-        } else {
-          const topicSyn = synonyms.find(syn => topics.has(syn));
-          if (topicSyn) {
-            score += isGen ? 1.0 : 4.0;
-            reasons.push(`Topic tag matches '${topicSyn}' (related to '${term}')`);
-            matched = true;
-          }
-        }
-
-        if (tech.has(term)) {
-          score += isGen ? 1.5 : 4.0;
-          reasons.push(`Tech stack includes '${term}'`);
-          matched = true;
-        } else {
-          const techSyn = synonyms.find(syn => tech.has(syn));
-          if (techSyn) {
-            score += isGen ? 1.0 : 3.5;
-            reasons.push(`Tech stack includes '${techSyn}' (related to '${term}')`);
-            matched = true;
-          }
-        }
-
-        if (term === lang) {
-          score += 4.0;
-          reasons.push(`Primary language is '${term}'`);
-          matched = true;
+        if (term === norm.lang) {
+          addHit(4.0, `Primary language is '${term}'`);
         }
 
         const termRe = termRegexMap.get(term);
-        if (desc && termRe.test(desc)) {
-          score += isGen ? 1.0 : 3.5;
-          reasons.push(`Description mentions '${term}'`);
-          matched = true;
-        } else if (desc) {
-          const descSyn = synonyms.find(syn => termRegexMap.get(syn).test(desc));
-          if (descSyn) {
-            score += isGen ? 0.5 : 2.5;
-            reasons.push(`Description mentions '${descSyn}' (related to '${term}')`);
-            matched = true;
+        if (norm.desc) {
+          if (termRe.test(norm.desc)) {
+            addHit(isGen ? 1.0 : 3.5, `Description mentions '${term}'`);
+          } else {
+            const synRe = synRegexMap.get(term);
+            const synMatch = synRe ? norm.desc.match(synRe) : null;
+            if (synMatch) {
+              addHit(isGen ? 0.5 : 2.5, `Description mentions '${synMatch[1]}' (related to '${term}')`);
+            }
           }
         }
 
-        if (readme && termRe.test(readme)) {
-          score += isGen ? 0.5 : 2.0;
-          reasons.push(`Readme mentions '${term}'`);
-          matched = true;
+        if (norm.readme && termRe.test(norm.readme)) {
+          addHit(isGen ? 0.5 : 2.0, `Readme mentions '${term}'`);
         }
 
-        if (cluster && termRe.test(cluster)) {
-          score += isGen ? 0.5 : 2.0;
-          reasons.push(`Belongs to domain '${term}'`);
-          matched = true;
+        if (norm.cluster && termRe.test(norm.cluster)) {
+          addHit(isGen ? 0.5 : 2.0, `Belongs to domain '${term}'`);
         }
 
         if (matched && !isGen) matchedSpecific++;
       });
 
       if (score <= 0) return null;
-      return { repo, score, reasons: Array.from(new Set(reasons)), matchedSpecific };
+      return { repo: norm.repo, score, reasons: Array.from(new Set(reasons)), matchedSpecific };
     }
 
     function renderMatcherNoMatch(query) {
@@ -3672,17 +3902,19 @@ class DashboardGenerator:
       const specificTerms = searchTerms.filter(t => !GENERIC_TERMS.has(t));
 
       const termRegexMap = new Map();
+      const synRegexMap = new Map();
       searchTerms.forEach(term => {
         if (!termRegexMap.has(term)) termRegexMap.set(term, compileWordRegex(term));
-        (SYNONYMS[term] || []).forEach(syn => {
-          if (!termRegexMap.has(syn)) termRegexMap.set(syn, compileWordRegex(syn));
-        });
+        if (!synRegexMap.has(term)) {
+          const synRe = compileSynonymGroupRegex(SYNONYMS[term]);
+          if (synRe) synRegexMap.set(term, synRe);
+        }
       });
 
-      const repos = KB_DATA.repositories || [];
+      const normRepos = getNormalizedReposForMatcher(KB_DATA.repositories || []);
       const scored = [];
-      repos.forEach(repo => {
-        const entry = scoreRepoForQuery(repo, queryLower, searchTerms, termRegexMap);
+      normRepos.forEach(norm => {
+        const entry = scoreRepoForQuery(norm, queryLower, searchTerms, termRegexMap, synRegexMap);
         if (entry) scored.push(entry);
       });
 
@@ -3709,26 +3941,6 @@ class DashboardGenerator:
       } else {
         zoomToCluster(clusterId, true);
       }
-    }
-
-    function onEdgeFilterChange(edgeType) {
-      activeEdgeFilter = edgeType;
-      refreshGraphHighlights();
-    }
-
-    function onLabelModeChange(mode) {
-      activeLabelMode = mode || 'smart';
-      updateSemanticZoom();
-    }
-
-    function onSpacingModeChange(mode) {
-      activeSpacingMode = mode || 'balanced';
-      recomputeGraphSpacing();
-    }
-
-    function onGraphSearch(query) {
-      activeSearchQuery = (query || '').trim().toLowerCase();
-      refreshGraphHighlights();
     }
 
     function togglePhysics() {
@@ -3825,12 +4037,12 @@ class DashboardGenerator:
 
     function renderRepoTable() {
       const repos = KB_DATA.repositories || [];
-      const nodeById = new Map(((KB_DATA.graph && KB_DATA.graph.nodes) || []).map(n => [String(n.id), n]));
+      const graphNodeById = new Map(((KB_DATA.graph && KB_DATA.graph.nodes) || []).map(n => [String(n.id), n]));
       const tbody = document.getElementById('repo-table-body');
       if (!tbody) return;
 
       tbody.innerHTML = repos.map(r => {
-        const gNode = nodeById.get(String(r.id)) || {};
+        const gNode = graphNodeById.get(String(r.id)) || {};
         const connections = gNode.total_degree !== undefined
           ? gNode.total_degree
           : ((gNode.in_degree || 0) + (gNode.out_degree || 0));
@@ -4346,20 +4558,18 @@ class DashboardGenerator:
     function copyRawJson() {
       syncRawJsonViewer();
       const viewer = document.getElementById('raw-json-viewer');
-      if (viewer) {
-        viewer.select();
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(viewer.value);
-          } else {
-            document.execCommand('copy');
-          }
-          showToast('JSON copied to clipboard!');
-        } catch (e) {
-          try { document.execCommand('copy'); } catch (_) {}
-          showToast('JSON copied to clipboard!');
+      if (!viewer) return;
+      viewer.select();
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(viewer.value);
+        } else {
+          document.execCommand('copy');
         }
+      } catch (e) {
+        try { document.execCommand('copy'); } catch (_) {}
       }
+      showToast('JSON copied to clipboard!');
     }
 
     function exportDataJson() {

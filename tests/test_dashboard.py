@@ -1,5 +1,5 @@
-import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -151,11 +151,39 @@ class TestDashboardGenerator(unittest.TestCase):
             html_out = f.read()
         self.assertIn("Repository Architecture Dashboard", html_out)
 
-    def test_dashboard_js_runtime_behaviors_with_node(self):
+    def _run_node_probe(self, dash_path: str, probe_body: str, label: str) -> None:
         node_bin = shutil.which("node")
         if not node_bin:
-            self.skipTest("Node.js not available for dashboard JS runtime verification")
+            self.skipTest(f"Node.js not available for {label}")
+        preamble = r"""
+const fs = require('fs');
+const vm = require('vm');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const dataMatch = html.match(/<script id="kb-data" type="application\/json">([\s\S]*?)<\/script>/);
+const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+const themeInitCode = scripts[0][1];
+const appCode = scripts[scripts.length - 1][1];
 
+const assert = (cond, msg) => { if (!cond) throw new Error('ASSERT FAILED: ' + msg); };
+const assertEq = (a, b, msg) => {
+  if (JSON.stringify(a) !== JSON.stringify(b)) {
+    throw new Error(msg + ': got ' + JSON.stringify(a) + ', expected ' + JSON.stringify(b));
+  }
+};
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", preamble + probe_body, dash_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"{label} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+
+    def test_dashboard_js_runtime_behaviors_with_node(self):
         metadata = {"owner": "live-org", "input_url": "https://github.com/live-org", "is_offline_fixture": False}
         clusters_data = {
             "clusters": [
@@ -236,20 +264,6 @@ class TestDashboardGenerator(unittest.TestCase):
 
         dash_path = self.generator.generate(metadata, clusters_data, graph_data)
         js_probe = r"""
-const fs = require('fs');
-const vm = require('vm');
-const html = fs.readFileSync(process.argv[1], 'utf8');
-const dataMatch = html.match(/<script id="kb-data" type="application\/json">([\s\S]*?)<\/script>/);
-const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-const appCode = scripts[1][1];
-
-const assert = (cond, msg) => { if (!cond) throw new Error('ASSERT FAILED: ' + msg); };
-const assertEq = (a, b, msg) => {
-  if (JSON.stringify(a) !== JSON.stringify(b)) {
-    throw new Error(msg + ': got ' + JSON.stringify(a) + ', expected ' + JSON.stringify(b));
-  }
-};
-
 const elements = {};
 let tableRows = [];
 const mkEl = (id, props = {}) => {
@@ -403,17 +417,178 @@ assertEq(liveKb.graph.nodes.filter(n => n.is_hub).map(n => n.name), liveKb.graph
   assertEq(currKb.metadata.owner, 'live-org', 'current preset restores live-org');
 })().catch(err => { console.error(err); process.exit(1); });
 """
-        proc = subprocess.run(
-            [node_bin, "-e", js_probe, dash_path],
-            capture_output=True,
-            text=True,
-            check=False,
+        self._run_node_probe(dash_path, js_probe, "Dashboard JS runtime assertions")
+
+    def test_theme_selector_icon_only_and_system_mode_runtime(self):
+        dash_path = self.generator.generate(
+            {"owner": "theme-org", "input_url": "https://github.com/theme-org"},
+            {"clusters": [], "repositories": []},
+            {"nodes": [], "edges": [], "cluster_connectivity_matrix": {}},
         )
-        self.assertEqual(
-            proc.returncode,
-            0,
-            f"Dashboard JS runtime assertions failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
-        )
+        paths_to_check = [
+            dash_path,
+            os.path.join(REPO_ROOT, "output", "dashboard.html"),
+            os.path.join(REPO_ROOT, "examples", "sample_output", "dashboard.html"),
+        ]
+        for path in paths_to_check:
+            with open(path, "r", encoding="utf-8") as f:
+                html_out = f.read()
+            self.assertNotIn('id="btn-toggle-theme"', html_out, path)
+            self.assertIn('id="themeSelector"', html_out, path)
+            style_match = re.search(r"<style>(.*?)</style>", html_out, re.DOTALL)
+            self.assertIsNotNone(style_match, path)
+            self.assertIn(':root[data-theme="light"]', style_match.group(1), path)
+            self.assertIsNone(
+                re.search(r'(?<!:root)(?<!html)\[data-theme="(?:light|dark)"\]', style_match.group(1)),
+                f"{path}: bare [data-theme] CSS selector would match theme buttons",
+            )
+            for btn_id, mode in (
+                ("themeBtnLight", "light"),
+                ("themeBtnDark", "dark"),
+                ("themeBtnSystem", "system"),
+            ):
+                m = re.search(rf'<button\b[^>]*id="{btn_id}"[^>]*>(.*?)</button>', html_out, re.DOTALL)
+                self.assertIsNotNone(m, f"{path}: missing {btn_id}")
+                self.assertIn(f'data-theme="{mode}"', m.group(0))
+                self.assertIn("<svg", m.group(1))
+                self.assertEqual(re.sub(r"<[^>]+>", "", m.group(1)).strip(), "", f"{path}: {btn_id} has visible text")
+
+        js_probe = r"""
+// 1. Anti-FOUC head script: default system, explicit stored, and storage failure fallback
+function runAntiFouc(stored, prefersDark, throwOnStorage = false) {
+  const rootAttrs = {};
+  const ctx = {
+    localStorage: {
+      getItem: () => { if (throwOnStorage) throw new Error('blocked'); return stored; },
+    },
+    window: { matchMedia: () => ({ matches: prefersDark }) },
+    document: { documentElement: { setAttribute: (k, v) => { rootAttrs[k] = String(v); } } },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(themeInitCode, ctx);
+  return rootAttrs;
+}
+assertEq(runAntiFouc(null, true)['data-theme'], 'dark', 'Anti-FOUC default system dark');
+assertEq(runAntiFouc(null, false)['data-theme'], 'light', 'Anti-FOUC default system light');
+assertEq(runAntiFouc('light', true)['data-theme'], 'light', 'Anti-FOUC stored light overrides dark OS');
+assertEq(runAntiFouc('dark', false)['data-theme'], 'dark', 'Anti-FOUC stored dark overrides light OS');
+assertEq(runAntiFouc('invalid', false)['data-theme'], 'light', 'Anti-FOUC invalid value falls back to system');
+assertEq(runAntiFouc('light', true, true)['data-theme'], 'dark', 'Anti-FOUC storage error falls back to system');
+
+// 2. App controller: 3-way buttons, aria-pressed, active class, localStorage, live matchMedia change, graph refresh
+const rootAttrs = {};
+const store = {};
+let storageThrows = false;
+let prefersDark = false;
+let mqListeners = [];
+
+function mkBtn(id, theme) {
+  const attrs = { 'data-theme': theme, 'aria-pressed': 'false' };
+  const classes = new Set(['theme-selector-btn']);
+  const listeners = {};
+  return {
+    id,
+    attrs,
+    classes,
+    classList: {
+      toggle(cls, force) { if (force) classes.add(cls); else classes.delete(cls); },
+      contains(cls) { return classes.has(cls); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] ?? null; },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    click() { (listeners.click || []).forEach(fn => fn()); },
+  };
+}
+
+const btnLight = mkBtn('themeBtnLight', 'light');
+const btnDark = mkBtn('themeBtnDark', 'dark');
+const btnSystem = mkBtn('themeBtnSystem', 'system');
+const selectorEl = {
+  id: 'themeSelector',
+  querySelectorAll: () => [btnLight, btnDark, btnSystem],
+};
+const elements = {
+  'kb-data': { textContent: dataMatch[1] },
+  themeSelector: selectorEl,
+  themeBtnLight: btnLight,
+  themeBtnDark: btnDark,
+  themeBtnSystem: btnSystem,
+  toast: { textContent: '', style: {} },
+};
+
+const appCtx = {
+  console, URL, AbortController, setTimeout, clearTimeout,
+  localStorage: {
+    getItem(k) { if (storageThrows) throw new Error('denied'); return k in store ? store[k] : null; },
+    setItem(k, v) { if (storageThrows) throw new Error('denied'); store[k] = String(v); },
+  },
+  window: {
+    matchMedia: (q) => ({
+      media: q,
+      get matches() { return q === '(prefers-color-scheme: dark)' ? prefersDark : false; },
+      addEventListener(ev, fn) { if (ev === 'change') mqListeners.push(fn); },
+    }),
+    addEventListener: () => {},
+  },
+  document: {
+    documentElement: {
+      setAttribute(k, v) { rootAttrs[k] = String(v); },
+      getAttribute(k) { return rootAttrs[k] ?? null; },
+    },
+    getElementById: (id) => elements[id] || null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  },
+};
+vm.createContext(appCtx);
+vm.runInContext(appCode, appCtx);
+vm.runInContext('updateSemanticZoom = () => { __zoomCount++; }; showToast = () => {};', Object.assign(appCtx, { __zoomCount: 0 }));
+
+appCtx.initThemeController();
+assertEq(rootAttrs['data-theme'], 'light', 'Init system with light OS');
+assertEq(btnSystem.getAttribute('aria-pressed'), 'true', 'System button pressed by default');
+assert(btnSystem.classList.contains('active'), 'System button has active class');
+assertEq(btnLight.getAttribute('aria-pressed'), 'false', 'Light button not pressed');
+assertEq(btnDark.getAttribute('aria-pressed'), 'false', 'Dark button not pressed');
+
+// Live OS change in system mode updates theme & re-renders graph
+prefersDark = true;
+const prevZoom = appCtx.__zoomCount;
+mqListeners.forEach(fn => fn({ matches: true }));
+assertEq(rootAttrs['data-theme'], 'dark', 'Live OS dark change updates data-theme in system mode');
+assert(appCtx.__zoomCount > prevZoom, 'Live OS change triggers graph semantic zoom refresh');
+
+// Click Light button
+btnLight.click();
+assertEq(rootAttrs['data-theme'], 'light', 'Light click sets data-theme=light');
+assertEq(store['github-repo-kb-theme'], 'light', 'Light persisted to localStorage');
+assertEq(btnLight.getAttribute('aria-pressed'), 'true', 'Light button pressed');
+assertEq(btnDark.getAttribute('aria-pressed'), 'false', 'Dark button unpressed');
+assertEq(btnSystem.getAttribute('aria-pressed'), 'false', 'System button unpressed');
+
+// OS change while in explicit Light mode does not override
+prefersDark = true;
+mqListeners.forEach(fn => fn({ matches: true }));
+assertEq(rootAttrs['data-theme'], 'light', 'OS change ignored in explicit light mode');
+
+// Click Dark button even when localStorage throws
+storageThrows = true;
+btnDark.click();
+assertEq(rootAttrs['data-theme'], 'dark', 'Dark click works when storage throws');
+assertEq(btnDark.getAttribute('aria-pressed'), 'true', 'Dark button pressed');
+assert(btnDark.classList.contains('active'), 'Dark button active');
+assert(!btnLight.classList.contains('active'), 'Light button no longer active');
+
+// Switch back to System
+storageThrows = false;
+prefersDark = false;
+btnSystem.click();
+assertEq(rootAttrs['data-theme'], 'light', 'System click resolves current OS preference');
+assertEq(store['github-repo-kb-theme'], 'system', 'System persisted to localStorage');
+assertEq(btnSystem.getAttribute('aria-pressed'), 'true', 'System button pressed');
+"""
+        self._run_node_probe(dash_path, js_probe, "Theme selector runtime assertions")
 
 
 if __name__ == "__main__":

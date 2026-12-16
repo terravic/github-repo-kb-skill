@@ -5,11 +5,11 @@ Generates structured JSON and Markdown knowledge base documentation from scanned
 metadata, clusters, and knowledge graph relationships.
 """
 
+from collections import defaultdict
+from datetime import datetime, timezone
 import html
 import json
 import os
-import re
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Set
 
 from scripts.security_utils import (
@@ -19,7 +19,8 @@ from scripts.security_utils import (
     write_text_safe,
 )
 
-_WHITESPACE_RE = re.compile(r"\s+")
+_MD_LABEL_TRANS = str.maketrans({"[": r"\[", "]": r"\]"})
+_MD_URL_TRANS = str.maketrans({"(": "%28", ")": "%29", " ": "%20"})
 
 
 class KnowledgeBaseGenerator:
@@ -32,9 +33,7 @@ class KnowledgeBaseGenerator:
     def _sanitize_md_text(value: Any, default: str = "") -> str:
         """Sanitize untrusted text for safe Markdown rendering (strip control chars, HTML, remote images)."""
         raw = strip_control_chars(value if value is not None else default, allow_newlines=False)
-        cleaned = _WHITESPACE_RE.sub(" ", raw).strip()
-        if not cleaned:
-            cleaned = default
+        cleaned = " ".join(raw.split()) or default
         # Neutralize raw HTML injection and remote Markdown image exfiltration
         return html.escape(cleaned, quote=False).replace("![", r"\![")
 
@@ -51,10 +50,8 @@ class KnowledgeBaseGenerator:
     @classmethod
     def _sanitize_md_link(cls, label: Any, url: Any) -> str:
         """Build a safe Markdown hyperlink with escaped label and validated http(s) URL."""
-        safe_label = cls._sanitize_md_cell(label, default="repository")
-        safe_label = safe_label.replace("[", r"\[").replace("]", r"\]")
-        safe_url = sanitize_http_url(url, default="#")
-        safe_url = safe_url.replace("(", "%28").replace(")", "%29").replace(" ", "%20")
+        safe_label = cls._sanitize_md_cell(label, default="repository").translate(_MD_LABEL_TRANS)
+        safe_url = sanitize_http_url(url, default="#").translate(_MD_URL_TRANS)
         return f"[{safe_label}]({safe_url})"
 
     def generate_all(
@@ -147,11 +144,12 @@ class KnowledgeBaseGenerator:
         for repo_id in cluster.get("repositories", []):
             repo = repo_lookup.get(repo_id) or {}
             for tech in repo.get("tech_stack", []):
-                if isinstance(tech, str) and tech.strip() and tech not in seen:
-                    seen.add(tech)
-                    derived.append(tech)
-                    if len(derived) == 8:
-                        return derived
+                if not isinstance(tech, str) or not tech.strip() or tech in seen:
+                    continue
+                seen.add(tech)
+                derived.append(tech)
+                if len(derived) == 8:
+                    return derived
         return derived
 
     def _render_summary_section(
@@ -257,9 +255,9 @@ class KnowledgeBaseGenerator:
             for rid, repo in repo_lookup.items()
         }
 
-        edges_by_type: Dict[str, List[Dict[str, Any]]] = {}
+        edges_by_type: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         for edge in edges:
-            edges_by_type.setdefault(edge.get("type", "related_to"), []).append(edge)
+            edges_by_type[edge.get("type", "related_to")].append(edge)
 
         for rel_type, type_edges in edges_by_type.items():
             type_title = self._sanitize_md_text(str(rel_type).replace("_", " ").title(), default="Related")

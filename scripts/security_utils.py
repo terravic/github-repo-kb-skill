@@ -5,6 +5,7 @@ Zero-dependency standard-library helpers shared across scanner, clusterer,
 knowledge base generator, dashboard generator, query engine, and CLI.
 """
 
+import base64
 import csv
 import errno
 import hashlib
@@ -15,7 +16,7 @@ import os
 import re
 import stat
 import urllib.parse
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 MAX_CONFIG_BYTES = 1 * 1024 * 1024      # 1 MB
 MAX_JSON_DATA_BYTES = 25 * 1024 * 1024  # 25 MB
@@ -23,6 +24,7 @@ MAX_REGEX_LENGTH = 256
 MAX_STRING_FIELD_LENGTH = 4096
 MAX_TOPIC_ITEMS = 100
 MAX_REPOS_LIMIT = 1000
+ALLOWED_GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 
 _ALLOWED_CONFIG_ROOT_KEYS = frozenset(
     {"target_url", "auth_token", "scan_options", "clustering_rules", "output"}
@@ -41,8 +43,10 @@ _ALLOWED_RULE_KEYS = frozenset(
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
 )
-_CONTROL_CHARS_NO_NL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_CONTROL_CHARS_KEEP_NL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CONTROL_CHARS_NO_NL_TRANS = str.maketrans({c: " " for c in (*range(0x20), 0x7F)})
+_CONTROL_CHARS_KEEP_NL_TRANS = str.maketrans(
+    {c: None for c in (*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F)}
+)
 
 # Known credential / secret token patterns for log redaction
 _SECRET_PATTERNS = [
@@ -148,10 +152,37 @@ def strip_control_chars(text: Any, allow_newlines: bool = False) -> str:
     """Remove ANSI escape sequences and non-printable ASCII control characters."""
     if text is None:
         return ""
-    cleaned = _ANSI_ESCAPE_RE.sub("", str(text))
-    if allow_newlines:
-        return _CONTROL_CHARS_KEEP_NL_RE.sub("", cleaned)
-    return _CONTROL_CHARS_NO_NL_RE.sub(" ", cleaned)
+    cleaned = str(text)
+    if "\x1b" in cleaned:
+        cleaned = _ANSI_ESCAPE_RE.sub("", cleaned)
+    return cleaned.translate(
+        _CONTROL_CHARS_KEEP_NL_TRANS if allow_newlines else _CONTROL_CHARS_NO_NL_TRANS
+    )
+
+
+def csp_sha256_token(data: Union[str, bytes]) -> str:
+    """Return a CSP script-src hash token (`'sha256-...'`) for a UTF-8 script body or raw bytes."""
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    digest = base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii")
+    return f"'sha256-{digest}'"
+
+
+def validate_max_repos(
+    value: Any,
+    field_name: str = "max_repos",
+    *,
+    clamp_upper: bool = False,
+) -> int:
+    """Validate max_repos as a positive non-bool integer, optionally clamping at MAX_REPOS_LIMIT."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        if clamp_upper:
+            raise ValueError(f"{field_name} must be a positive integer.")
+        raise ValueError(f"{field_name} must be an integer between 1 and {MAX_REPOS_LIMIT}.")
+    if clamp_upper:
+        return min(value, MAX_REPOS_LIMIT)
+    if value > MAX_REPOS_LIMIT:
+        raise ValueError(f"{field_name} must be an integer between 1 and {MAX_REPOS_LIMIT}.")
+    return value
 
 
 def sanitize_http_url(url: Any, default: str = "#") -> str:
@@ -193,11 +224,29 @@ def _get_protected_system_dirs() -> List[str]:
     return dirs
 
 
-def _is_within(path_real: str, dir_real: str) -> bool:
+def is_within_dir(path_real: str, dir_real: str) -> bool:
+    """Return True if resolved path_real resides inside dir_real."""
     try:
         return os.path.commonpath([dir_real, path_real]) == dir_real
     except ValueError:
         return False
+
+
+_is_within = is_within_dir
+
+
+def _assert_not_protected_dir(real_candidate: str, raw_path: str) -> None:
+    home_dir = os.path.expanduser("~")
+    sensitive_dirs = _get_protected_system_dirs() + [
+        os.path.join(home_dir, ".ssh"),
+        os.path.join(home_dir, ".gnupg"),
+        os.path.join(home_dir, ".config", "gh"),
+    ]
+    for protected in sensitive_dirs:
+        if is_within_dir(real_candidate, os.path.realpath(protected)):
+            raise ValueError(
+                f"Refusing to write into protected system/credential directory: '{raw_path}'."
+            )
 
 
 def validate_path_safe(
@@ -225,7 +274,7 @@ def validate_path_safe(
 
     if must_be_within_base:
         effective_base = os.path.realpath(base_dir or os.getcwd())
-        if not _is_within(real_candidate, effective_base):
+        if not is_within_dir(real_candidate, effective_base):
             raise ValueError(
                 f"Path '{raw_path}' escapes allowed base directory '{effective_base}'."
             )
@@ -233,19 +282,7 @@ def validate_path_safe(
     if for_write:
         if os.path.islink(candidate):
             raise ValueError(f"Refusing to write to symlink path: '{raw_path}'.")
-
-        home_dir = os.path.expanduser("~")
-        sensitive_dirs = _get_protected_system_dirs() + [
-            os.path.join(home_dir, ".ssh"),
-            os.path.join(home_dir, ".gnupg"),
-            os.path.join(home_dir, ".config", "gh"),
-        ]
-        for protected in sensitive_dirs:
-            real_protected = os.path.realpath(protected)
-            if _is_within(real_candidate, real_protected):
-                raise ValueError(
-                    f"Refusing to write into protected system/credential directory: '{raw_path}'."
-                )
+        _assert_not_protected_dir(real_candidate, raw_path)
 
     return candidate
 
@@ -283,6 +320,47 @@ def _reject_unknown_keys(mapping: Dict[str, Any], allowed: frozenset, label: str
         raise ValueError(f"Undefined {label}: {sorted(unknown)}")
 
 
+def _validate_scan_options(scan_opts: Any) -> None:
+    if not isinstance(scan_opts, dict):
+        raise ValueError("'scan_options' must be a JSON object.")
+    _reject_unknown_keys(scan_opts, _ALLOWED_SCAN_OPTION_KEYS, "'scan_options' keys")
+    for bkey in ("include_forks", "include_archived"):
+        if bkey in scan_opts and not isinstance(scan_opts[bkey], bool):
+            raise ValueError(f"'scan_options.{bkey}' must be a boolean.")
+    if "max_repos" in scan_opts:
+        validate_max_repos(scan_opts["max_repos"], field_name="'scan_options.max_repos'")
+    if "offline_fixture" in scan_opts and not isinstance(scan_opts["offline_fixture"], str):
+        raise ValueError("'scan_options.offline_fixture' must be a string.")
+
+
+def _validate_output_options(out_opts: Any) -> None:
+    if not isinstance(out_opts, dict):
+        raise ValueError("'output' must be a JSON object.")
+    _reject_unknown_keys(out_opts, _ALLOWED_OUTPUT_KEYS, "'output' keys")
+    if "output_dir" in out_opts and (
+        not isinstance(out_opts["output_dir"], str) or not out_opts["output_dir"].strip()
+    ):
+        raise ValueError("'output.output_dir' must be a non-empty string.")
+    for bkey in ("generate_dashboard", "generate_markdown", "generate_json"):
+        if bkey in out_opts and not isinstance(out_opts[bkey], bool):
+            raise ValueError(f"'output.{bkey}' must be a boolean.")
+
+
+def _validate_clustering_rules(rules: Any) -> List[Dict[str, Any]]:
+    if not isinstance(rules, list):
+        raise ValueError("'clustering_rules' must be a list of rule objects.")
+    validated_rules: List[Dict[str, Any]] = []
+    for idx, rule in enumerate(rules):
+        if not isinstance(rule, dict):
+            raise ValueError(f"Clustering rule at index {idx} must be an object.")
+        _reject_unknown_keys(rule, _ALLOWED_RULE_KEYS, f"keys in clustering rule at index {idx}")
+        for rkey in _ALLOWED_RULE_KEYS:
+            if rkey in rule and not isinstance(rule[rkey], str):
+                raise ValueError(f"'clustering_rules[{idx}].{rkey}' must be a string.")
+        validated_rules.append(rule)
+    return validated_rules
+
+
 def validate_config_schema(data: Any) -> Dict[str, Any]:
     """Validate configuration JSON against strict allowed keys and expected value types."""
     if not isinstance(data, dict):
@@ -291,56 +369,16 @@ def validate_config_schema(data: Any) -> Dict[str, Any]:
     _reject_unknown_keys(data, _ALLOWED_CONFIG_ROOT_KEYS, "top-level configuration keys")
 
     cleaned: Dict[str, Any] = dict(data)
-
     if "target_url" in cleaned and not isinstance(cleaned["target_url"], str):
         raise ValueError("'target_url' must be a string.")
     if "auth_token" in cleaned and not isinstance(cleaned["auth_token"], str):
         raise ValueError("'auth_token' must be a string.")
-
     if "scan_options" in cleaned:
-        scan_opts = cleaned["scan_options"]
-        if not isinstance(scan_opts, dict):
-            raise ValueError("'scan_options' must be a JSON object.")
-        _reject_unknown_keys(scan_opts, _ALLOWED_SCAN_OPTION_KEYS, "'scan_options' keys")
-        for bkey in ("include_forks", "include_archived"):
-            if bkey in scan_opts and not isinstance(scan_opts[bkey], bool):
-                raise ValueError(f"'scan_options.{bkey}' must be a boolean.")
-        if "max_repos" in scan_opts:
-            mr = scan_opts["max_repos"]
-            if isinstance(mr, bool) or not isinstance(mr, int) or mr <= 0 or mr > MAX_REPOS_LIMIT:
-                raise ValueError(
-                    f"'scan_options.max_repos' must be an integer between 1 and {MAX_REPOS_LIMIT}."
-                )
-        if "offline_fixture" in scan_opts and not isinstance(scan_opts["offline_fixture"], str):
-            raise ValueError("'scan_options.offline_fixture' must be a string.")
-
+        _validate_scan_options(cleaned["scan_options"])
     if "output" in cleaned:
-        out_opts = cleaned["output"]
-        if not isinstance(out_opts, dict):
-            raise ValueError("'output' must be a JSON object.")
-        _reject_unknown_keys(out_opts, _ALLOWED_OUTPUT_KEYS, "'output' keys")
-        if "output_dir" in out_opts and (
-            not isinstance(out_opts["output_dir"], str) or not out_opts["output_dir"].strip()
-        ):
-            raise ValueError("'output.output_dir' must be a non-empty string.")
-        for bkey in ("generate_dashboard", "generate_markdown", "generate_json"):
-            if bkey in out_opts and not isinstance(out_opts[bkey], bool):
-                raise ValueError(f"'output.{bkey}' must be a boolean.")
-
+        _validate_output_options(cleaned["output"])
     if "clustering_rules" in cleaned:
-        rules = cleaned["clustering_rules"]
-        if not isinstance(rules, list):
-            raise ValueError("'clustering_rules' must be a list of rule objects.")
-        validated_rules: List[Dict[str, Any]] = []
-        for idx, rule in enumerate(rules):
-            if not isinstance(rule, dict):
-                raise ValueError(f"Clustering rule at index {idx} must be an object.")
-            _reject_unknown_keys(rule, _ALLOWED_RULE_KEYS, f"keys in clustering rule at index {idx}")
-            for rkey in _ALLOWED_RULE_KEYS:
-                if rkey in rule and not isinstance(rule[rkey], str):
-                    raise ValueError(f"'clustering_rules[{idx}].{rkey}' must be a string.")
-            validated_rules.append(rule)
-        cleaned["clustering_rules"] = validated_rules
+        cleaned["clustering_rules"] = _validate_clustering_rules(cleaned["clustering_rules"])
 
     return cleaned
 
@@ -355,6 +393,7 @@ def load_json_limited(path: str, max_bytes: int = MAX_JSON_DATA_BYTES) -> Any:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode):
             raise FileNotFoundError(f"JSON file not found: {path}")
+        # Fast-fail via fstat before reading, then re-verify actual read bytes against TOCTOU growth.
         if st.st_size > max_bytes:
             raise ValueError(
                 f"JSON file '{os.path.basename(path)}' exceeds maximum allowed size "
@@ -366,7 +405,9 @@ def load_json_limited(path: str, max_bytes: int = MAX_JSON_DATA_BYTES) -> Any:
             f"JSON file '{os.path.basename(path)}' exceeds maximum allowed size "
             f"({max_bytes} bytes)."
         )
-    return json.loads(raw.decode("utf-8-sig"))
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    return json.loads(raw)
 
 
 def _is_safe_regex_ast(
@@ -387,8 +428,8 @@ def _is_safe_regex_ast(
 
         if op in _REGEX_REPEAT_OPS:
             min_c, max_c, sub = av
-            is_variable = (min_c != max_c) or (max_c == _RE_PARSER.MAXREPEAT) or (max_c > 1)
             is_multi = (max_c == _RE_PARSER.MAXREPEAT) or (max_c > 1)
+            is_variable = is_multi or (min_c != max_c)
 
             if in_repeat and is_variable:
                 return False
@@ -409,16 +450,17 @@ def _is_safe_regex_ast(
         prev_was_multi_repeat = False
 
         if op == _RE_PARSER.SUBPATTERN:
-            sub = av[-1]
-            if not _is_safe_regex_ast(sub, in_repeat=in_repeat, depth=depth + 1):
+            if not _is_safe_regex_ast(av[-1], in_repeat=in_repeat, depth=depth + 1):
                 return False
         elif op == _RE_PARSER.BRANCH:
             if in_repeat:
                 return False
             _, branches = av
-            for branch in branches:
-                if not _is_safe_regex_ast(branch, in_repeat=in_repeat, depth=depth + 1):
-                    return False
+            if any(
+                not _is_safe_regex_ast(branch, in_repeat=in_repeat, depth=depth + 1)
+                for branch in branches
+            ):
+                return False
 
     return True
 
@@ -482,7 +524,7 @@ def _repo_belongs_to_user(repo: Dict[str, Any], user_lower: str) -> bool:
         return False
     if parsed.scheme.lower() not in ("http", "https"):
         return False
-    if (parsed.hostname or "").lower() not in ("github.com", "www.github.com"):
+    if (parsed.hostname or "").lower() not in ALLOWED_GITHUB_HOSTS:
         return False
     path_parts = [seg for seg in parsed.path.split("/") if seg]
     return len(path_parts) >= 2 and path_parts[0].lower() == user_lower
@@ -630,6 +672,60 @@ def export_user_data(
     }
 
 
+def _purge_result(
+    user_id: str,
+    *,
+    purged: bool = False,
+    deleted_repositories: int = 0,
+    removed_files: Optional[List[str]] = None,
+    regenerated_files: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    return {
+        "user_id": user_id,
+        "purged": purged,
+        "deleted_repositories": deleted_repositories,
+        "removed_files": removed_files or [],
+        "regenerated_files": regenerated_files or [],
+    }
+
+
+def _regenerate_after_partial_purge(
+    safe_dir: str,
+    meta: Dict[str, Any],
+    remaining_repos: List[Dict[str, Any]],
+) -> Tuple[List[str], List[str]]:
+    # Deferred imports prevent circular dependencies with modules that import security_utils.
+    from scripts.clusterer import RepositoryClusterer
+    from scripts.dashboard_generator import DashboardGenerator
+    from scripts.graph_builder import KnowledgeGraphBuilder
+    from scripts.kb_generator import KnowledgeBaseGenerator
+
+    clusters_data = RepositoryClusterer().cluster_repositories(remaining_repos)
+    graph_data = KnowledgeGraphBuilder().build_graph(
+        repositories=clusters_data.get("repositories", []),
+        clusters=clusters_data.get("clusters", []),
+    )
+    kb_files = KnowledgeBaseGenerator(output_dir=safe_dir).generate_all(
+        metadata=dict(meta),
+        clusters_data=clusters_data,
+        graph_data=graph_data,
+    )
+    dash_path = DashboardGenerator(output_dir=safe_dir).generate(
+        metadata=dict(meta),
+        clusters_data=clusters_data,
+        graph_data=graph_data,
+    )
+    export_path = os.path.join(safe_dir, "knowledge_base_export.json")
+    removed_files = [export_path] if _safe_unlink(export_path) else []
+    regenerated_files = [
+        kb_files["knowledge_base_json"],
+        kb_files["knowledge_graph_json"],
+        kb_files["knowledge_base_md"],
+        dash_path,
+    ]
+    return removed_files, regenerated_files
+
+
 def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]:
     """
     Permanently purge all stored metadata and generated artifacts associated with a
@@ -647,13 +743,7 @@ def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]
     )
     loaded = _load_user_kb(safe_dir)
     if loaded is None:
-        return {
-            "user_id": clean_uid,
-            "purged": False,
-            "deleted_repositories": 0,
-            "removed_files": [],
-            "regenerated_files": [],
-        }
+        return _purge_result(clean_uid)
 
     meta, repos = loaded
     uid_lower = clean_uid.lower()
@@ -665,66 +755,32 @@ def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]
     deleted_count = len(repos) - len(remaining_repos)
 
     if not owner_matches and deleted_count == 0:
-        return {
-            "user_id": clean_uid,
-            "purged": False,
-            "deleted_repositories": 0,
-            "removed_files": [],
-            "regenerated_files": [],
-        }
+        return _purge_result(clean_uid)
 
-    if owner_matches or len(remaining_repos) == 0:
+    if owner_matches or not remaining_repos:
         removed_files = [
             fpath
             for fname in artifact_names
             if _safe_unlink(fpath := os.path.join(safe_dir, fname))
         ]
-        return {
-            "user_id": clean_uid,
-            "purged": True,
-            "deleted_repositories": len(repos) if owner_matches else deleted_count,
-            "removed_files": removed_files,
-            "regenerated_files": [],
-        }
+        return _purge_result(
+            clean_uid,
+            purged=True,
+            deleted_repositories=len(repos) if owner_matches else deleted_count,
+            removed_files=removed_files,
+        )
 
-    # Partial purge within a multi-owner dataset: re-cluster and regenerate all artifacts cleanly
-    from scripts.clusterer import RepositoryClusterer
-    from scripts.dashboard_generator import DashboardGenerator
-    from scripts.graph_builder import KnowledgeGraphBuilder
-    from scripts.kb_generator import KnowledgeBaseGenerator
-
-    clusterer = RepositoryClusterer()
-    clusters_data = clusterer.cluster_repositories(remaining_repos)
-    graph_data = KnowledgeGraphBuilder().build_graph(
-        repositories=clusters_data.get("repositories", []),
-        clusters=clusters_data.get("clusters", []),
+    removed_files, regenerated_files = _regenerate_after_partial_purge(
+        safe_dir, meta, remaining_repos
     )
-    kb_files = KnowledgeBaseGenerator(output_dir=safe_dir).generate_all(
-        metadata=dict(meta),
-        clusters_data=clusters_data,
-        graph_data=graph_data,
+    return _purge_result(
+        clean_uid,
+        purged=True,
+        deleted_repositories=deleted_count,
+        removed_files=removed_files,
+        regenerated_files=regenerated_files,
     )
-    dash_path = DashboardGenerator(output_dir=safe_dir).generate(
-        metadata=dict(meta),
-        clusters_data=clusters_data,
-        graph_data=graph_data,
-    )
-    export_path = os.path.join(safe_dir, "knowledge_base_export.json")
-    removed_files = [export_path] if _safe_unlink(export_path) else []
-
-    regenerated = [
-        kb_files["knowledge_base_json"],
-        kb_files["knowledge_graph_json"],
-        kb_files["knowledge_base_md"],
-        dash_path,
-    ]
-    return {
-        "user_id": clean_uid,
-        "purged": True,
-        "deleted_repositories": deleted_count,
-        "removed_files": removed_files,
-        "regenerated_files": regenerated,
-    }
 
 
+# CamelCase alias retained per FR-7.1 compatibility contract.
 deleteUserData = delete_user_data

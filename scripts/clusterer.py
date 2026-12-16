@@ -7,14 +7,30 @@ merely technical frameworks or programming languages.
 """
 
 from collections import Counter
+import heapq
 import re
 import sys
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Set, Tuple
 
 from scripts.security_utils import sanitize_hex_color, validate_safe_regex
 
 _TOKEN_RE = re.compile(r"\b[a-z0-9_\-]+\b")
 _SPLIT_RE = re.compile(r"[-_]+")
+
+_GENERAL_CLUSTER: Dict[str, Any] = {
+    "id": "general-utilities",
+    "name": "General & Utilities",
+    "description": "General purpose repositories and multi-disciplinary tools.",
+    "color": "#64748B",
+}
+
+
+class _TaxonomyEntry(NamedTuple):
+    cluster: Dict[str, Any]
+    keywords: FrozenSet[str]
+    languages: FrozenSet[str]
+    name_weight: float
+    desc_weight: float
 
 
 THEMATIC_TAXONOMY = [
@@ -170,13 +186,13 @@ class RepositoryClusterer:
         self.taxonomy = [dict(c) for c in THEMATIC_TAXONOMY]
         self.custom_rules = custom_rules or []
         self.taxonomy_by_id = {c["id"]: c for c in self.taxonomy}
-        self._scored_taxonomy: List[Tuple[Dict[str, Any], FrozenSet[str], FrozenSet[str], float, float]] = [
-            (
-                cluster,
-                frozenset(cluster["keywords"]),
-                frozenset(cluster.get("languages", ())),
-                6.0 + cluster.get("priority", 5) * 0.5,
-                2.0 + cluster.get("priority", 5) * 0.2,
+        self._scored_taxonomy: List[_TaxonomyEntry] = [
+            _TaxonomyEntry(
+                cluster=cluster,
+                keywords=frozenset(cluster["keywords"]),
+                languages=frozenset(cluster.get("languages", ())),
+                name_weight=6.0 + cluster.get("priority", 5) * 0.5,
+                desc_weight=2.0 + cluster.get("priority", 5) * 0.2,
             )
             for cluster in self.taxonomy
         ]
@@ -203,9 +219,12 @@ class RepositoryClusterer:
     def _tokenize(text: str) -> Set[str]:
         """Extract both compound tokens and hyphen/underscore-delimited sub-tokens."""
         tokens = set(_TOKEN_RE.findall(text))
-        for tok in list(tokens):
-            if "-" in tok or "_" in tok:
-                tokens.update(part for part in _SPLIT_RE.split(tok) if part)
+        if "-" in text or "_" in text:
+            sub_tokens: List[str] = []
+            for tok in tokens:
+                if "-" in tok or "_" in tok:
+                    sub_tokens.extend(part for part in _SPLIT_RE.split(tok) if part)
+            tokens.update(sub_tokens)
         return tokens
 
     def _build_custom_cluster(self, rule: Dict[str, Any]) -> Dict[str, Any]:
@@ -255,33 +274,28 @@ class RepositoryClusterer:
         best_cluster: Optional[Dict[str, Any]] = None
         best_score = 0.0
 
-        for cluster, kw_set, lang_set, name_weight, desc_weight in self._scored_taxonomy:
+        for entry in self._scored_taxonomy:
             score = 0.0
             # Name/topic hits outweigh prose matches so explicit repo tags dominate noisy READMEs
-            name_topic_hits = sum(1 for kw in kw_set if kw in tokens)
+            name_topic_hits = len(entry.keywords & tokens)
             if name_topic_hits:
-                score += name_topic_hits * name_weight
+                score += name_topic_hits * entry.name_weight
 
-            desc_hits = sum(1 for kw in kw_set if kw in desc_tokens)
+            desc_hits = len(entry.keywords & desc_tokens)
             if desc_hits:
-                score += desc_hits * desc_weight
+                score += desc_hits * entry.desc_weight
 
-            if lang in lang_set:
+            if lang in entry.languages:
                 score += 1.5
 
             if score > best_score:
                 best_score = score
-                best_cluster = cluster
+                best_cluster = entry.cluster
 
         if best_cluster is not None:
             return best_cluster
 
-        return {
-            "id": "general-utilities",
-            "name": "General & Utilities",
-            "description": "General purpose repositories and multi-disciplinary tools.",
-            "color": "#64748B",
-        }
+        return dict(_GENERAL_CLUSTER)
 
     def cluster_repositories(self, repositories: List[Dict[str, Any]]) -> Dict[str, Any]:
         """
@@ -293,10 +307,10 @@ class RepositoryClusterer:
         for repo in repositories:
             cluster = self.classify_repository(repo)
             cid = cluster["id"]
-            safe_color = sanitize_hex_color(cluster.get("color"), default="#3B82F6")
-
-            if cid not in cluster_map:
-                cluster_map[cid] = {
+            cdata = cluster_map.get(cid)
+            if cdata is None:
+                safe_color = sanitize_hex_color(cluster.get("color"), default="#3B82F6")
+                cdata = {
                     "id": cid,
                     "name": cluster["name"],
                     "description": cluster["description"],
@@ -306,26 +320,30 @@ class RepositoryClusterer:
                     "languages": Counter(),
                     "tech_counts": Counter(),
                 }
+                cluster_map[cid] = cdata
 
             repo_copy = dict(repo)
             repo_copy["cluster_id"] = cid
-            repo_copy["cluster_name"] = cluster["name"]
-            repo_copy["cluster_color"] = safe_color
+            repo_copy["cluster_name"] = cdata["name"]
+            repo_copy["cluster_color"] = cdata["color"]
 
-            cdata = cluster_map[cid]
             cdata["repositories"].append(repo_copy["id"])
             cdata["total_stars"] += repo_copy.get("stars", 0)
             cdata["languages"][repo_copy.get("primary_language", "Other")] += 1
 
             for tech in repo_copy.get("tech_stack", []):
-                if isinstance(tech, str) and tech.strip():
-                    cdata["tech_counts"][tech.strip()] += 1
+                if isinstance(tech, str):
+                    stripped = tech.strip()
+                    if stripped:
+                        cdata["tech_counts"][stripped] += 1
 
             classified_repos.append(repo_copy)
 
         active_clusters: List[Dict[str, Any]] = []
         for cid, cdata in cluster_map.items():
-            top_tech = sorted(cdata["tech_counts"].items(), key=lambda x: (-x[1], x[0].lower()))
+            top_tech = heapq.nsmallest(
+                8, cdata["tech_counts"].items(), key=lambda x: (-x[1], x[0].lower())
+            )
             active_clusters.append({
                 "id": cid,
                 "name": cdata["name"],
@@ -335,7 +353,7 @@ class RepositoryClusterer:
                 "repositories": cdata["repositories"],
                 "total_stars": cdata["total_stars"],
                 "top_languages": [lang for lang, _ in cdata["languages"].most_common(3)],
-                "tech_stack": [tech for tech, _ in top_tech[:8]],
+                "tech_stack": [tech for tech, _ in top_tech],
             })
 
         active_clusters.sort(key=lambda x: x["repo_count"], reverse=True)

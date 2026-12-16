@@ -6,10 +6,19 @@ calculates centrality metrics, detects architecture hubs, and produces clean edg
 for any public GitHub organization, user, or repository collection.
 """
 
+import bisect
+from collections import defaultdict
 import re
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 _WORD_TOKEN_RE = re.compile(r"\w+")
+
+_REL_DEPENDS_ON = "depends_on"
+_REL_INTEGRATES_WITH = "integrates_with"
+_REL_INTERFACES_WITH = "interfaces_with"
+_REL_ROUTES_TO = "routes_to"
+_REL_PROVISIONS = "provisions"
+_REL_SHARES_TECH = "shares_tech"
 
 _HIGH_VALUE_TECH = frozenset({
     "kafka", "redis", "postgresql", "postgres", "grpc", "rabbitmq",
@@ -19,15 +28,18 @@ _INFRA_DEPLOY_KEYWORDS = ("gateway", "pipeline", "auth", "server", "app")
 _GENERAL_CLUSTERS = frozenset({"general", "general-utilities"})
 
 
+class _MentionEntry(NamedTuple):
+    order_idx: int
+    repo: Dict[str, Any]
+    pattern: Optional[re.Pattern]
+
+
 def _build_mention_index(
     repo_by_name: Dict[str, Dict[str, Any]],
-) -> Tuple[
-    Dict[str, List[Tuple[int, Dict[str, Any], Optional[re.Pattern]]]],
-    List[Tuple[int, Dict[str, Any], re.Pattern]],
-]:
+) -> Tuple[Dict[str, List[_MentionEntry]], List[_MentionEntry]]:
     """Index repo names (>=3 chars) by anchor word token for O(|desc|) whole-word mention matching."""
-    by_token: Dict[str, List[Tuple[int, Dict[str, Any], Optional[re.Pattern]]]] = {}
-    special: List[Tuple[int, Dict[str, Any], re.Pattern]] = []
+    by_token: Dict[str, List[_MentionEntry]] = defaultdict(list)
+    special: List[_MentionEntry] = []
 
     for idx, (other_name, other_repo) in enumerate(repo_by_name.items()):
         if len(other_name) < 3:
@@ -35,15 +47,16 @@ def _build_mention_index(
         word_parts = _WORD_TOKEN_RE.findall(other_name)
         if word_parts and other_name.startswith(word_parts[0]) and other_name.endswith(word_parts[-1]):
             if len(word_parts) == 1 and word_parts[0] == other_name:
-                by_token.setdefault(other_name, []).append((idx, other_repo, None))
+                by_token[other_name].append(_MentionEntry(idx, other_repo, None))
             else:
                 anchor = max(word_parts, key=len)
                 pat = re.compile(r"\b" + re.escape(other_name) + r"\b")
-                by_token.setdefault(anchor, []).append((idx, other_repo, pat))
+                by_token[anchor].append(_MentionEntry(idx, other_repo, pat))
         else:
-            special.append((idx, other_repo, re.compile(r"\b" + re.escape(other_name) + r"\b")))
+            pat = re.compile(r"\b" + re.escape(other_name) + r"\b")
+            special.append(_MentionEntry(idx, other_repo, pat))
 
-    return by_token, special
+    return dict(by_token), special
 
 
 class KnowledgeGraphBuilder:
@@ -89,7 +102,7 @@ class KnowledgeGraphBuilder:
                 return
             edge_key = (source_id, target_id, rel_type)
             if edge_key in edge_keys_seen or (
-                rel_type == "shares_tech" and (target_id, source_id, rel_type) in edge_keys_seen
+                rel_type == _REL_SHARES_TECH and (target_id, source_id, rel_type) in edge_keys_seen
             ):
                 return
 
@@ -182,11 +195,11 @@ class KnowledgeGraphBuilder:
             for raw_dep in repo.get("dependencies", []):
                 dep = raw_dep.lower()
                 matched_target = repo_by_name.get(dep) or repo_by_name.get(dep.split("/")[-1])
-                if matched_target and matched_target["id"] != repo_id:
+                if matched_target:
                     add_edge(
                         source_id=repo_id,
                         target_id=matched_target["id"],
-                        rel_type="depends_on",
+                        rel_type=_REL_DEPENDS_ON,
                         label="Depends on",
                         description=f"{repo['name']} imports and depends on {matched_target['name']}.",
                         weight=2.5,
@@ -196,82 +209,85 @@ class KnowledgeGraphBuilder:
                 desc_tokens = set(_WORD_TOKEN_RE.findall(repo_desc))
                 matched_mentions: List[Tuple[int, Dict[str, Any]]] = []
                 for tok in desc_tokens:
-                    for order_idx, other_repo, pat in mention_by_token.get(tok, ()):
-                        if other_repo["id"] != repo_id and (pat is None or pat.search(repo_desc)):
-                            matched_mentions.append((order_idx, other_repo))
-                for order_idx, other_repo, pat in special_mentions:
-                    if other_repo["id"] != repo_id and pat.search(repo_desc):
-                        matched_mentions.append((order_idx, other_repo))
+                    for entry in mention_by_token.get(tok, ()):
+                        if entry.repo["id"] != repo_id and (
+                            entry.pattern is None or entry.pattern.search(repo_desc)
+                        ):
+                            matched_mentions.append((entry.order_idx, entry.repo))
+                for entry in special_mentions:
+                    if entry.repo["id"] != repo_id and entry.pattern is not None and entry.pattern.search(repo_desc):
+                        matched_mentions.append((entry.order_idx, entry.repo))
                 matched_mentions.sort(key=lambda item: item[0])
                 for _, other_repo in matched_mentions:
                     add_edge(
                         source_id=repo_id,
                         target_id=other_repo["id"],
-                        rel_type="integrates_with",
+                        rel_type=_REL_INTEGRATES_WITH,
                         label="Integrates with",
                         description=f"{repo['name']} references and integrates with {other_repo['name']}.",
                         weight=2.0,
                     )
 
-            if "sdk" in repo_name or "client" in repo_name:
-                for other in core_api_gateways:
-                    if other["id"] != repo_id:
-                        add_edge(
-                            source_id=repo_id,
-                            target_id=other["id"],
-                            rel_type="interfaces_with",
-                            label="Client SDK for",
-                            description=f"{repo['name']} provides client bindings for {other['name']}.",
-                            weight=1.8,
-                        )
-
-            if "gateway" in repo_name or "proxy" in repo_name:
-                for other in core_non_gateways:
-                    if other["id"] != repo_id:
-                        add_edge(
-                            source_id=repo_id,
-                            target_id=other["id"],
-                            rel_type="routes_to",
-                            label="Routes API to",
-                            description=f"{repo['name']} routes API requests to {other['name']}.",
-                            weight=2.0,
-                        )
-
-            if repo_cluster == "frontend-applications":
-                for other in sdk_client_repos:
-                    if other["id"] != repo_id:
-                        add_edge(
-                            source_id=repo_id,
-                            target_id=other["id"],
-                            rel_type="depends_on",
-                            label="Consumes SDK",
-                            description=f"{repo['name']} uses {other['name']} for API integration.",
-                            weight=2.0,
-                        )
-
-            if repo_cluster == "infrastructure-devops":
-                for other in infra_targets:
-                    if other["id"] != repo_id:
-                        add_edge(
-                            source_id=repo_id,
-                            target_id=other["id"],
-                            rel_type="provisions",
-                            label="Provisions & Deploys",
-                            description=f"{repo['name']} manages infrastructure and deployment for {other['name']}.",
-                            weight=1.2,
-                        )
-
-            if repo_cluster == "utilities-libraries":
-                for other in core_platform_repos:
-                    if other["id"] != repo_id:
-                        add_edge(
-                            source_id=other["id"],
-                            target_id=repo_id,
-                            rel_type="depends_on",
-                            label="Uses Shared Lib",
-                            description=f"{other['name']} leverages common utilities from {repo['name']}.",
-                            weight=1.5,
-                        )
+            role_specs = (
+                (
+                    "sdk" in repo_name or "client" in repo_name,
+                    core_api_gateways,
+                    _REL_INTERFACES_WITH,
+                    "Client SDK for",
+                    "{src} provides client bindings for {tgt}.",
+                    1.8,
+                    False,
+                ),
+                (
+                    "gateway" in repo_name or "proxy" in repo_name,
+                    core_non_gateways,
+                    _REL_ROUTES_TO,
+                    "Routes API to",
+                    "{src} routes API requests to {tgt}.",
+                    2.0,
+                    False,
+                ),
+                (
+                    repo_cluster == "frontend-applications",
+                    sdk_client_repos,
+                    _REL_DEPENDS_ON,
+                    "Consumes SDK",
+                    "{src} uses {tgt} for API integration.",
+                    2.0,
+                    False,
+                ),
+                (
+                    repo_cluster == "infrastructure-devops",
+                    infra_targets,
+                    _REL_PROVISIONS,
+                    "Provisions & Deploys",
+                    "{src} manages infrastructure and deployment for {tgt}.",
+                    1.2,
+                    False,
+                ),
+                (
+                    repo_cluster == "utilities-libraries",
+                    core_platform_repos,
+                    _REL_DEPENDS_ON,
+                    "Uses Shared Lib",
+                    "{src} leverages common utilities from {tgt}.",
+                    1.5,
+                    True,
+                ),
+            )
+            for matches_role, targets, rel_type, label, desc_fmt, weight, reverse in role_specs:
+                if not matches_role:
+                    continue
+                for other in targets:
+                    src, tgt = (other, repo) if reverse else (repo, other)
+                    add_edge(
+                        source_id=src["id"],
+                        target_id=tgt["id"],
+                        rel_type=rel_type,
+                        label=label,
+                        description=desc_fmt.format(src=src["name"], tgt=tgt["name"]),
+                        weight=weight,
+                    )
 
     def _add_shared_tech_edges(
         self,
@@ -279,30 +295,40 @@ class KnowledgeGraphBuilder:
         has_edge_pair: Callable[[Any, Any, str], bool],
         add_edge: Callable[..., None],
     ) -> None:
-        repo_high_tech = [
-            {tl for t in repo.get("tech_stack", []) if (tl := t.lower()) in _HIGH_VALUE_TECH}
-            for repo in repositories
-        ]
-        total_repos = len(repositories)
+        repo_high_tech: List[List[str]] = []
+        tech_to_indices: Dict[str, List[int]] = defaultdict(list)
+        for idx, repo in enumerate(repositories):
+            techs = sorted(
+                {tl for t in repo.get("tech_stack", []) if (tl := t.lower()) in _HIGH_VALUE_TECH}
+            )
+            repo_high_tech.append(techs)
+            for tech in techs:
+                tech_to_indices[tech].append(idx)
+
+        threshold = self.min_shared_tech_threshold
         for i, repo_a in enumerate(repositories):
             tech_a = repo_high_tech[i]
             if not tech_a:
                 continue
-            for j in range(i + 1, total_repos):
-                tech_b = repo_high_tech[j]
-                if not tech_b:
-                    continue
-                common = tech_a.intersection(tech_b)
-                if len(common) < self.min_shared_tech_threshold:
+            shared_by_j: Dict[int, List[str]] = defaultdict(list)
+            for tech in tech_a:
+                peers = tech_to_indices[tech]
+                start = bisect.bisect_right(peers, i)
+                for j in peers[start:]:
+                    shared_by_j[j].append(tech)
+
+            for j in sorted(shared_by_j):
+                common = shared_by_j[j]
+                if len(common) < threshold:
                     continue
                 repo_b = repositories[j]
-                if has_edge_pair(repo_a["id"], repo_b["id"], "depends_on"):
+                if has_edge_pair(repo_a["id"], repo_b["id"], _REL_DEPENDS_ON):
                     continue
-                tech_list_str = ", ".join(sorted(common))
+                tech_list_str = ", ".join(common)
                 add_edge(
                     source_id=repo_a["id"],
                     target_id=repo_b["id"],
-                    rel_type="shares_tech",
+                    rel_type=_REL_SHARES_TECH,
                     label=f"Shared Tech ({tech_list_str})",
                     description=f"{repo_a['name']} and {repo_b['name']} both utilize {tech_list_str}.",
                     weight=1.0,
@@ -321,36 +347,49 @@ class KnowledgeGraphBuilder:
         edge_cap = total_repos * 2
         repo_langs = [(r.get("primary_language") or "").lower() for r in repositories]
 
+        by_cluster: Dict[str, List[int]] = defaultdict(list)
+        by_lang: Dict[str, List[int]] = defaultdict(list)
+        for idx, repo in enumerate(repositories):
+            cid = repo.get("cluster_id")
+            if cid and cid not in _GENERAL_CLUSTERS:
+                by_cluster[cid].append(idx)
+            lang = repo_langs[idx]
+            if lang and lang != "other":
+                by_lang[lang].append(idx)
+
         for i, repo_a in enumerate(repositories):
             if len(edges) >= edge_cap:
                 break
             lang_a = repo_langs[i]
             cluster_a = repo_a.get("cluster_id")
-            for j in range(i + 1, total_repos):
+
+            candidate_js: Set[int] = set()
+            if cluster_a and cluster_a not in _GENERAL_CLUSTERS:
+                c_peers = by_cluster[cluster_a]
+                candidate_js.update(c_peers[bisect.bisect_right(c_peers, i):])
+            if lang_a and lang_a != "other":
+                l_peers = by_lang[lang_a]
+                candidate_js.update(l_peers[bisect.bisect_right(l_peers, i):])
+
+            for j in sorted(candidate_js):
                 if len(edges) >= edge_cap:
                     break
                 repo_b = repositories[j]
-                lang_b = repo_langs[j]
-                cluster_b = repo_b.get("cluster_id")
-
-                same_domain = cluster_a == cluster_b and cluster_a not in _GENERAL_CLUSTERS
-                same_lang = bool(lang_a) and lang_a == lang_b and lang_a != "other"
-                if not (same_domain or same_lang):
-                    continue
-                if has_edge_pair(repo_a["id"], repo_b["id"], "shares_tech") or has_edge_pair(
-                    repo_a["id"], repo_b["id"], "depends_on"
+                if has_edge_pair(repo_a["id"], repo_b["id"], _REL_SHARES_TECH) or has_edge_pair(
+                    repo_a["id"], repo_b["id"], _REL_DEPENDS_ON
                 ):
                     continue
 
+                same_lang = bool(lang_a) and lang_a == repo_langs[j] and lang_a != "other"
                 reason = (
                     f"Shared {repo_a.get('primary_language')} stack"
-                    if lang_a == lang_b
+                    if same_lang
                     else f"Shared domain ({repo_a.get('cluster_name')})"
                 )
                 add_edge(
                     source_id=repo_a["id"],
                     target_id=repo_b["id"],
-                    rel_type="shares_tech",
+                    rel_type=_REL_SHARES_TECH,
                     label=reason,
                     description=f"{repo_a['name']} and {repo_b['name']} share {reason.lower()}.",
                     weight=0.8,

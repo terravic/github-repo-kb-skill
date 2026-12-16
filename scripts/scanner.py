@@ -5,6 +5,7 @@ Fetches and normalizes repository metadata from any public GitHub account (organ
 individual repository, or offline synthetic fixtures.
 """
 
+import itertools
 import json
 import os
 import re
@@ -13,11 +14,11 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 from scripts.security_utils import (
+    ALLOWED_GITHUB_HOSTS,
     MAX_JSON_DATA_BYTES,
-    MAX_REPOS_LIMIT,
     MAX_STRING_FIELD_LENGTH,
     MAX_TOPIC_ITEMS,
     deterministic_id,
@@ -26,10 +27,10 @@ from scripts.security_utils import (
     normalize_token,
     redact_secrets,
     sanitize_http_url,
+    validate_max_repos,
     validate_path_safe,
 )
 
-ALLOWED_GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 ALLOWED_API_HOST = "api.github.com"
 _OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
@@ -44,7 +45,6 @@ _TECH_KEYWORDS_RE = re.compile(
 )
 MAX_API_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MB per API page
 MAX_ERROR_BODY_BYTES = 4096
-MAX_ALLOWED_REPOS = MAX_REPOS_LIMIT
 MAX_PAGES = 50
 _PER_PAGE = 100
 
@@ -98,9 +98,40 @@ class GitHubScanner:
         self.token = normalize_token(token) or normalize_token(os.environ.get("GITHUB_TOKEN"))
         self.user_agent = user_agent
         self._ssl_ctx: Optional[ssl.SSLContext] = None
+        self._opener: Optional[urllib.request.OpenerDirector] = None
 
     @staticmethod
-    def parse_github_url(url: str) -> Tuple[str, str, Optional[str]]:
+    def _extract_github_path(cleaned: str, original_url: str) -> str:
+        if "://" in cleaned:
+            parsed = urllib.parse.urlsplit(cleaned)
+            if parsed.scheme.lower() not in ("http", "https"):
+                raise ValueError(
+                    f"Unsupported URL scheme '{parsed.scheme}': only http/https github.com URLs are allowed."
+                )
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("GitHub target URL must not contain embedded credentials.")
+            if parsed.port not in (None, 80, 443):
+                raise ValueError(f"Unsupported port '{parsed.port}' in GitHub URL.")
+            host = (parsed.hostname or "").lower()
+            if host not in ALLOWED_GITHUB_HOSTS:
+                raise ValueError(f"Unsupported host '{host}': only github.com targets are allowed.")
+            if parsed.query or parsed.fragment:
+                raise ValueError("GitHub target URL must not contain query parameters or fragments.")
+            return parsed.path
+
+        if any(ch in cleaned for ch in (":", "@", "?", "#")):
+            raise ValueError(f"Invalid GitHub URL or identifier: '{original_url}'")
+        raw_parts = [p for p in cleaned.split("/") if p]
+        if not raw_parts:
+            raise ValueError(f"Invalid GitHub URL or identifier: '{original_url}'")
+        if raw_parts[0].lower() in ALLOWED_GITHUB_HOSTS:
+            return "/".join(raw_parts[1:])
+        if "." in raw_parts[0]:
+            raise ValueError(f"Unsupported host '{raw_parts[0]}': only github.com targets are allowed.")
+        return cleaned
+
+    @classmethod
+    def parse_github_url(cls, url: str) -> Tuple[str, str, Optional[str]]:
         """
         Parse GitHub URL or handle to determine target type (org/user vs single repo).
         Returns tuple: (target_type, owner, repo_name)
@@ -112,34 +143,7 @@ class GitHubScanner:
         if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00", "\t", " ")):
             raise ValueError(f"Invalid GitHub URL or identifier: '{url}'")
 
-        if "://" in cleaned:
-            parsed = urllib.parse.urlsplit(cleaned)
-            if parsed.scheme.lower() not in ("http", "https"):
-                raise ValueError(f"Unsupported URL scheme '{parsed.scheme}': only http/https github.com URLs are allowed.")
-            if parsed.username is not None or parsed.password is not None:
-                raise ValueError("GitHub target URL must not contain embedded credentials.")
-            if parsed.port not in (None, 80, 443):
-                raise ValueError(f"Unsupported port '{parsed.port}' in GitHub URL.")
-            host = (parsed.hostname or "").lower()
-            if host not in ALLOWED_GITHUB_HOSTS:
-                raise ValueError(f"Unsupported host '{host}': only github.com targets are allowed.")
-            if parsed.query or parsed.fragment:
-                raise ValueError("GitHub target URL must not contain query parameters or fragments.")
-            path = parsed.path
-        else:
-            if any(ch in cleaned for ch in (":", "@", "?", "#")):
-                raise ValueError(f"Invalid GitHub URL or identifier: '{url}'")
-            raw_parts = [p for p in cleaned.split("/") if p]
-            if not raw_parts:
-                raise ValueError(f"Invalid GitHub URL or identifier: '{url}'")
-            first_lower = raw_parts[0].lower()
-            if first_lower in ALLOWED_GITHUB_HOSTS:
-                path = "/".join(raw_parts[1:])
-            elif "." in raw_parts[0]:
-                raise ValueError(f"Unsupported host '{raw_parts[0]}': only github.com targets are allowed.")
-            else:
-                path = cleaned
-
+        path = cls._extract_github_path(cleaned, url)
         raw_segments = [p for p in path.strip("/").split("/") if p]
         if any(seg in (".", "..") or "%" in seg or "\\" in seg for seg in raw_segments):
             raise ValueError(f"Path traversal or encoded segment rejected in GitHub target: '{url}'")
@@ -191,9 +195,10 @@ class GitHubScanner:
             headers["Authorization"] = f"token {self.token}"
 
         req = urllib.request.Request(url, headers=headers)
-        opener = self._build_opener()
+        if self._opener is None:
+            self._opener = self._build_opener()
         try:
-            with opener.open(req, timeout=30) as response:
+            with self._opener.open(req, timeout=30) as response:
                 status = response.status
                 headers_dict = dict(response.headers)
                 raw_bytes = response.read(MAX_API_RESPONSE_BYTES + 1)
@@ -203,8 +208,7 @@ class GitHubScanner:
                         {"error": f"GitHub API response exceeded {MAX_API_RESPONSE_BYTES} byte limit."},
                         headers_dict,
                     )
-                data = json.loads(raw_bytes.decode("utf-8"))
-                return (status, data, headers_dict)
+                return (status, json.loads(raw_bytes), headers_dict)
         except urllib.error.HTTPError as e:
             error_body = ""
             try:
@@ -222,7 +226,7 @@ class GitHubScanner:
         except Exception as e:
             return (0, {"error": redact_secrets(e, [self.token])}, {})
 
-    def _raise_api_error(self, status: int, data: Any, context: str) -> None:
+    def _raise_api_error(self, status: int, data: Any, context: str) -> NoReturn:
         if status == 403 or "rate limit" in str(data).lower():
             raise PermissionError(
                 f"GitHub API rate limit exceeded ({status}). "
@@ -238,7 +242,10 @@ class GitHubScanner:
         if status == 200 and isinstance(data, dict):
             return [self._normalize_repo(data)]
         self._raise_api_error(status, data, f"Failed to fetch repository {owner}/{repo_name}")
-        return []
+
+    @staticmethod
+    def _owner_repos_url(endpoint: str, owner_q: str, page: int) -> str:
+        return f"https://api.github.com/{endpoint}/{owner_q}/repos?per_page={_PER_PAGE}&page={page}&sort=updated"
 
     def _fetch_owner_repos(
         self,
@@ -253,13 +260,11 @@ class GitHubScanner:
         is_org = True
         while len(repos) < bounded_max_repos and page <= MAX_PAGES:
             endpoint = "orgs" if is_org else "users"
-            api_url = f"https://api.github.com/{endpoint}/{owner_q}/repos?per_page={_PER_PAGE}&page={page}&sort=updated"
-            status, data, _ = self._make_api_request(api_url)
+            status, data, _ = self._make_api_request(self._owner_repos_url(endpoint, owner_q, page))
 
             if status == 404 and page == 1 and is_org:
                 is_org = False
-                api_url = f"https://api.github.com/users/{owner_q}/repos?per_page={_PER_PAGE}&page={page}&sort=updated"
-                status, data, _ = self._make_api_request(api_url)
+                status, data, _ = self._make_api_request(self._owner_repos_url("users", owner_q, page))
 
             if status != 200:
                 if page == 1 and status == 404:
@@ -274,11 +279,11 @@ class GitHubScanner:
                 break
 
             for raw_repo in data:
-                if not isinstance(raw_repo, dict):
-                    continue
-                if not include_forks and raw_repo.get("fork", False):
-                    continue
-                if not include_archived and raw_repo.get("archived", False):
+                if (
+                    not isinstance(raw_repo, dict)
+                    or (not include_forks and raw_repo.get("fork", False))
+                    or (not include_archived and raw_repo.get("archived", False))
+                ):
                     continue
                 repos.append(self._normalize_repo(raw_repo))
                 if len(repos) >= bounded_max_repos:
@@ -300,9 +305,7 @@ class GitHubScanner:
         """
         Scan any live public GitHub URL (organization, user, or single repository).
         """
-        if isinstance(max_repos, bool) or not isinstance(max_repos, int) or max_repos <= 0:
-            raise ValueError("max_repos must be a positive integer.")
-        bounded_max_repos = min(max_repos, MAX_ALLOWED_REPOS)
+        bounded_max_repos = validate_max_repos(max_repos, clamp_upper=True)
 
         target_type, owner, repo_name = self.parse_github_url(url)
         owner_q = urllib.parse.quote(owner, safe="")
@@ -341,10 +344,10 @@ class GitHubScanner:
         Load synthetic repository dataset from a local JSON fixture file.
         """
         safe_path = validate_path_safe(fixture_path)
-        if not os.path.isfile(safe_path):
-            raise FileNotFoundError(f"Fixture file not found: {fixture_path}")
-
-        raw_data = load_json_limited(safe_path, max_bytes=MAX_JSON_DATA_BYTES)
+        try:
+            raw_data = load_json_limited(safe_path, max_bytes=MAX_JSON_DATA_BYTES)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Fixture file not found: {fixture_path}") from exc
 
         if isinstance(raw_data, list):
             repos = [self._normalize_repo(r) for r in raw_data if isinstance(r, dict)]
@@ -409,6 +412,22 @@ class GitHubScanner:
         except (TypeError, ValueError):
             return default
 
+    @staticmethod
+    def _extract_license_name(license_info: Any) -> str:
+        if isinstance(license_info, dict):
+            return str(license_info.get("spdx_id") or license_info.get("name") or "None")[:128]
+        if isinstance(license_info, str):
+            return license_info[:128]
+        return "None"
+
+    @staticmethod
+    def _extract_safe_id(raw_id: Any, full_name: str) -> Any:
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            return raw_id
+        if isinstance(raw_id, str) and raw_id.strip() and len(raw_id) <= 128:
+            return raw_id.strip()
+        return deterministic_id(full_name)
+
     def _normalize_repo(self, raw: Dict[str, Any]) -> Dict[str, Any]:
         """Standardize repository metadata dictionary and infer technology stack."""
         raw_name = raw.get("name")
@@ -431,17 +450,11 @@ class GitHubScanner:
         is_fork = bool(raw.get("fork", False))
         is_archived = bool(raw.get("archived", False))
 
-        license_info = raw.get("license")
-        if isinstance(license_info, dict):
-            license_name = str(license_info.get("spdx_id") or license_info.get("name") or "None")[:128]
-        elif isinstance(license_info, str):
-            license_name = license_info[:128]
-        else:
-            license_name = "None"
+        license_name = self._extract_license_name(raw.get("license"))
 
         raw_deps = raw.get("dependencies", [])
         if isinstance(raw_deps, dict):
-            dependencies = [str(k)[:256] for k in list(raw_deps.keys())[:MAX_TOPIC_ITEMS]]
+            dependencies = [str(k)[:256] for k in itertools.islice(raw_deps, MAX_TOPIC_ITEMS)]
         else:
             dependencies = self._clean_str_list(raw_deps, max_len=256)
 
@@ -455,13 +468,7 @@ class GitHubScanner:
         for match in _TECH_KEYWORDS_RE.finditer(text_corpus):
             tech_set.add(match.group(0).title())
 
-        raw_id = raw.get("id")
-        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
-            safe_id: Any = raw_id
-        elif isinstance(raw_id, str) and raw_id.strip() and len(raw_id) <= 128:
-            safe_id = raw_id.strip()
-        else:
-            safe_id = deterministic_id(full_name)
+        safe_id = self._extract_safe_id(raw.get("id"), full_name)
 
         return {
             "id": safe_id,
