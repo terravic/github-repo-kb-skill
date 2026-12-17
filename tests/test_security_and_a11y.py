@@ -888,6 +888,55 @@ class TestSecurityAndAccessibility(unittest.TestCase):
         proc_empty_dir = self._run_cli("--query", "auth", "--output-dir", empty_q_dir)
         self.assertNotEqual(proc_empty_dir.returncode, 0)
 
+        # Explicit empty --output-dir "" must fail closed for --erase-user, --export-user, and --query
+        # (never silently fall back to default output/ or CWD)
+        isolated_cwd = os.path.join(self.temp_dir, "cwd_guard")
+        default_out = os.path.join(isolated_cwd, "output")
+        os.makedirs(default_out, exist_ok=True)
+        sentinel_kb = os.path.join(default_out, "knowledge_base.json")
+        cwd_kb = os.path.join(isolated_cwd, "knowledge_base.json")
+        sample_kb = {
+            "metadata": {"owner": "victim-org"},
+            "clusters": [],
+            "repositories": [
+                {
+                    "id": 1,
+                    "name": "auth-service",
+                    "full_name": "victim-org/auth-service",
+                    "description": "OAuth2 auth service",
+                    "topics": ["auth"],
+                    "tech_stack": ["Go"],
+                }
+            ],
+        }
+        for path in (sentinel_kb, cwd_kb):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(sample_kb, f)
+
+        proc_erase_empty = self._run_cli("--erase-user", "victim-org", "--output-dir", "", cwd=isolated_cwd)
+        self.assertNotEqual(proc_erase_empty.returncode, 0)
+        self.assertTrue(os.path.isfile(sentinel_kb), "Empty --output-dir must not delete default output/ KB")
+
+        proc_export_empty = self._run_cli("--export-user", "victim-org", "--output-dir", "", cwd=isolated_cwd)
+        self.assertNotEqual(proc_export_empty.returncode, 0)
+
+        proc_query_empty = self._run_cli("--query", "auth", "--output-dir", "", cwd=isolated_cwd)
+        self.assertNotEqual(proc_query_empty.returncode, 0)
+
+    def test_validate_path_safe_blocks_symlink_dir_with_trailing_slash(self):
+        real_dir = os.path.join(self.temp_dir, "real_target")
+        os.makedirs(real_dir, exist_ok=True)
+        link_dir = os.path.join(self.temp_dir, "link_target")
+        try:
+            os.symlink(real_dir, link_dir)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Symlink creation not permitted in this environment: {exc}")
+
+        for candidate in (link_dir, link_dir + os.sep, os.path.join(link_dir, ".")):
+            with self.subTest(candidate=candidate):
+                with self.assertRaises(ValueError):
+                    validate_path_safe(candidate, for_write=True)
+
     def test_cli_wires_config_output_and_scan_options_and_validates_max_repos(self):
         # 1. output.generate_* = false writes zero files
         no_out_dir = os.path.join(self.temp_dir, "no_out")

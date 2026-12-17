@@ -280,7 +280,7 @@ def validate_path_safe(
             )
 
     if for_write:
-        if os.path.islink(candidate):
+        if os.path.islink(os.path.normpath(candidate)):
             raise ValueError(f"Refusing to write to symlink path: '{raw_path}'.")
         _assert_not_protected_dir(real_candidate, raw_path)
 
@@ -289,7 +289,7 @@ def validate_path_safe(
 
 def assert_not_symlink_file(file_path: str) -> None:
     """Raise ValueError if a specific target file is a symbolic link."""
-    if os.path.islink(file_path):
+    if os.path.islink(os.path.normpath(file_path)):
         raise ValueError(f"Refusing to overwrite symlink file: '{file_path}'.")
 
 

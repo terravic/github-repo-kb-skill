@@ -482,7 +482,8 @@ def _handle_query_command(
                 )
             resolved_kb = res["knowledge_base_json"]
     elif resolved_kb is None and args.output_dir is not None:
-        resolved_kb = os.path.join(args.output_dir, "knowledge_base.json")
+        safe_out_dir = validate_path_safe(args.output_dir, for_write=False)
+        resolved_kb = os.path.join(safe_out_dir, "knowledge_base.json")
     query_knowledge_base(args.query, kb_path=resolved_kb)
 
 
@@ -510,7 +511,7 @@ def main():
         if args.erase_user is not None:
             erase_res = delete_user_data(
                 user_id=args.erase_user,
-                output_dir=args.output_dir or "output",
+                output_dir="output" if args.output_dir is None else args.output_dir,
             )
             print(json.dumps(erase_res, indent=2))
             return
@@ -518,7 +519,7 @@ def main():
         if args.export_user is not None:
             export_res = export_user_data(
                 user_id=args.export_user,
-                output_dir=args.output_dir or "output",
+                output_dir="output" if args.output_dir is None else args.output_dir,
                 fmt=args.export_format,
             )
             print(export_res["serialized"])
