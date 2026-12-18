@@ -465,6 +465,23 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_explicit_config_output_dir(
+    config_path: str, *, for_write: bool, override_output_dir: Optional[str] = None
+) -> Optional[str]:
+    """Validate an explicit --config path and resolve its confined output_dir unless overridden."""
+    cfg = load_config(config_path)
+    if override_output_dir is not None:
+        return override_output_dir
+    config_base_dir = os.path.dirname(os.path.abspath(config_path.strip()))
+    out_dir = cfg.get("output", {}).get("output_dir", "output")
+    return validate_path_safe(
+        out_dir,
+        base_dir=config_base_dir,
+        must_be_within_base=True,
+        for_write=for_write,
+    )
+
+
 def _handle_query_command(
     args: argparse.Namespace, pipeline_kwargs: Dict[str, Any]
 ) -> None:
@@ -481,9 +498,19 @@ def _handle_query_command(
                     "Knowledge base JSON was not generated (check output.generate_json configuration)."
                 )
             resolved_kb = res["knowledge_base_json"]
-    elif resolved_kb is None and args.output_dir is not None:
-        safe_out_dir = validate_path_safe(args.output_dir, for_write=False)
-        resolved_kb = os.path.join(safe_out_dir, "knowledge_base.json")
+    else:
+        cfg_out_dir: Optional[str] = None
+        if args.config is not None:
+            cfg_out_dir = _resolve_explicit_config_output_dir(
+                args.config,
+                for_write=False,
+                override_output_dir=args.output_dir if resolved_kb is None else "",
+            )
+        if resolved_kb is None and args.output_dir is not None:
+            safe_out_dir = validate_path_safe(args.output_dir, for_write=False)
+            resolved_kb = os.path.join(safe_out_dir, "knowledge_base.json")
+        elif resolved_kb is None and cfg_out_dir:
+            resolved_kb = os.path.join(cfg_out_dir, "knowledge_base.json")
     query_knowledge_base(args.query, kb_path=resolved_kb)
 
 
@@ -509,17 +536,31 @@ def main():
 
     try:
         if args.erase_user is not None:
+            erase_out_dir = (
+                _resolve_explicit_config_output_dir(
+                    args.config, for_write=True, override_output_dir=args.output_dir
+                )
+                if args.config is not None
+                else args.output_dir
+            )
             erase_res = delete_user_data(
                 user_id=args.erase_user,
-                output_dir="output" if args.output_dir is None else args.output_dir,
+                output_dir="output" if erase_out_dir is None else erase_out_dir,
             )
             print(json.dumps(erase_res, indent=2))
             return
 
         if args.export_user is not None:
+            export_out_dir = (
+                _resolve_explicit_config_output_dir(
+                    args.config, for_write=False, override_output_dir=args.output_dir
+                )
+                if args.config is not None
+                else args.output_dir
+            )
             export_res = export_user_data(
                 user_id=args.export_user,
-                output_dir="output" if args.output_dir is None else args.output_dir,
+                output_dir="output" if export_out_dir is None else export_out_dir,
                 fmt=args.export_format,
             )
             print(export_res["serialized"])

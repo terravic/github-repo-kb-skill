@@ -132,6 +132,20 @@ class TestKnowledgeBaseGenerator(unittest.TestCase):
         self.assertFalse(os.path.exists(none_dir))
         self.assertEqual(none_files["knowledge_base_md"], "")
 
+    def test_generate_all_handles_null_metadata_without_mutating_input(self):
+        original_meta = {"owner": "immut-org", "input_url": "https://github.com/immut-org"}
+        clusters_data = {"cluster_count": 0, "clusters": [], "repositories": []}
+        graph_data = {"total_nodes": 0, "total_edges": 0, "nodes": [], "edges": [], "cluster_connectivity_matrix": {}}
+
+        files = self.generator.generate_all(original_meta, clusters_data, graph_data)
+        self.assertNotIn("generated_at", original_meta)
+        self.assertTrue(os.path.isfile(files["knowledge_base_json"]))
+
+        null_dir = os.path.join(self.temp_dir, "null_meta")
+        null_gen = KnowledgeBaseGenerator(output_dir=null_dir)
+        null_files = null_gen.generate_all(None, clusters_data, graph_data)  # type: ignore[arg-type]
+        self.assertTrue(os.path.isfile(null_files["knowledge_base_md"]))
+
 
 if __name__ == "__main__":
     unittest.main()

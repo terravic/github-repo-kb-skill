@@ -109,6 +109,28 @@ class TestKnowledgeGraphBuilder(unittest.TestCase):
         graph = self.builder.build_graph(repos, [{"id": "general-utilities", "name": "General & Utilities"}])
         self.assertLessEqual(graph["total_edges"], len(repos) * 2)
 
+    def test_build_graph_handles_none_and_non_string_repo_fields(self):
+        repos = [
+            {
+                "id": 1,
+                "name": None,
+                "cluster_id": "core-platform",
+                "dependencies": None,
+                "tech_stack": None,
+                "primary_language": None,
+            },
+            {
+                "id": 2,
+                "name": "api-gateway",
+                "cluster_id": "core-platform",
+                "dependencies": [123, None, "missing-dep"],
+                "tech_stack": [None, 42, "Redis"],
+                "primary_language": "Go",
+            },
+        ]
+        graph = self.builder.build_graph(repos, self.clusters)
+        self.assertEqual(graph["total_nodes"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

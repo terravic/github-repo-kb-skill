@@ -75,7 +75,7 @@ The system executes a four-stage deterministic pipeline orchestrated by `scripts
 - **FR-5.1**: Render all six workspace views specified in [DESIGN.md](DESIGN.md): Knowledge Graph, Repository Matcher & Chat, Cluster Explorer, Repository Catalog, Cross-Domain Flow Matrix, and Raw JSON & Config.
 - **FR-5.2**: Provide interactive D3.js force simulation with zoom, pan, node dragging, cluster region hulls, semantic zoom label modes (`smart`, `all`, `hubs`), spacing profiles (`balanced`, `wide`, `compact`), live node search, cluster/relationship filters, auto-fit framing, and physics pause/resume.
 - **FR-5.3**: Provide an inspection side drawer displaying repository metadata, `[HUB]` and `[BRIDGE]` badges, tech stack, topics, external GitHub link, clickable incoming consumers, and clickable outgoing dependencies.
-- **FR-5.4**: Provide client-side public GitHub URL scanning (`Scan Address`), preset dataset switching, in-memory Dark/Light theme toggling, JSON file export, clipboard JSON copy, and print view support.
+- **FR-5.4**: Provide client-side public GitHub URL scanning (`Scan Address`), preset dataset switching, 3-way Light / Dark / System theme switching (`#themeSelector`) with local `localStorage` preference persistence, JSON file export, clipboard JSON copy, and print view support.
 
 ### FR-6: Agent Skill Integration
 - **FR-6.1**: Expose clear execution workflows, CLI invocations, configuration schema, and untrusted-data handling directives in `SKILL.md` for standard agent harnesses.
@@ -97,8 +97,8 @@ The system executes a four-stage deterministic pipeline orchestrated by `scripts
 - **NFR-1.6 (Strict Schema Validation, XSS, and CSP Defense)**: Inbound configuration files reject undefined schema keys (`validate_config_schema`); normalized repository payloads coerce and bound untrusted fields; generated `dashboard.html` escapes all embedded JSON and dynamic DOM values, restricts URLs to safe `http:`/`https:` schemes, contains zero inline HTML event handlers, enforces `Referrer-Policy: no-referrer`, and locks inline script execution via exact CSP `sha256` hashes. Generated `KNOWLEDGE_BASE.md` neutralizes Markdown/HTML injection and includes a Data Provenance Notice.
 - **NFR-1.7 (ReDoS Protection)**: Custom clustering regexes are bounded in length and screened for nested quantifier patterns before compilation.
 
-### NFR-2: Privacy and Zero-Storage Compliance (`docs/legal/`)
-- **NFR-2.1**: Generated `dashboard.html` sets zero cookies, performs zero `localStorage`/`sessionStorage`/`IndexedDB` operations, and makes zero outbound network requests on page load.
+### NFR-2: Privacy and Minimal-Storage Compliance (`docs/legal/`)
+- **NFR-2.1**: Generated `dashboard.html` sets zero cookies, performs zero `sessionStorage`/`IndexedDB` operations, limits `localStorage` strictly to the functional `github-repo-kb-theme` UI theme preference key (with in-memory fallback), and makes zero outbound network requests on page load.
 - **NFR-2.2**: All included sample datasets (`examples/synthetic_sample_org.json`) and test fixtures contain synthetic, non-PHI, non-PII data.
 - **NFR-2.3**: Legal and governance templates (`PRIVACY_POLICY.md`, `TERMS_OF_USE.md`, `REFUND_POLICY.md`, `COOKIE_AND_STORAGE_POLICY.md`, `ROPA_AND_GOVERNANCE.md`, `ACCESSIBILITY_STATEMENT.md`), security audit documentation (`SECURITY_AUDIT.md`), and software attribution (`THIRD_PARTY_LICENSES.md`) are maintained for operator review prior to public deployment.
 

@@ -168,6 +168,30 @@ class TestRepositoryClusterer(unittest.TestCase):
         self.assertEqual(result["cluster_count"], 1)
         self.assertEqual(set(result["clusters"][0]["tech_stack"]), {"Go", "PostgreSQL", "FHIR"})
 
+    def test_clusterer_handles_none_and_malformed_repo_fields(self):
+        malformed_repos = [
+            {
+                "name": None,
+                "description": None,
+                "primary_language": None,
+                "topics": None,
+                "tech_stack": None,
+                "stars": None,
+            },
+            {
+                "id": ["unhashable"],
+                "name": "fhir-service",
+                "primary_language": ["Go"],
+                "topics": ["fhir", None, True],
+                "tech_stack": ["Go", 123],
+                "stars": "bad",
+            },
+        ]
+        result = self.clusterer.cluster_repositories(malformed_repos)
+        self.assertEqual(len(result["repositories"]), 2)
+        self.assertTrue(all(isinstance(r["id"], int) for r in result["repositories"]))
+        self.assertEqual(result["clusters"][0]["total_stars"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -78,10 +78,11 @@ class KnowledgeBaseGenerator:
         os.makedirs(safe_output_dir, exist_ok=True)
 
         scanned_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        metadata["generated_at"] = scanned_time
+        safe_meta = dict(metadata) if isinstance(metadata, dict) else {}
+        safe_meta["generated_at"] = scanned_time
 
         kb_dict = {
-            "metadata": metadata,
+            "metadata": safe_meta,
             "summary": {
                 "total_repositories": len(clusters_data.get("repositories", [])),
                 "total_clusters": clusters_data.get("cluster_count", 0),

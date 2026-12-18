@@ -211,17 +211,23 @@ class GitHubScanner:
                 return (status, json.loads(raw_bytes), headers_dict)
         except urllib.error.HTTPError as e:
             error_body = ""
+            headers_dict = dict(e.headers) if e.headers else {}
             try:
                 error_body = e.read(MAX_ERROR_BODY_BYTES).decode("utf-8", errors="replace")
             except Exception:
                 pass
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
             return (
                 e.code,
                 {
                     "error": redact_secrets(e, [self.token]),
                     "body": redact_secrets(error_body, [self.token]),
                 },
-                dict(e.headers) if e.headers else {},
+                headers_dict,
             )
         except Exception as e:
             return (0, {"error": redact_secrets(e, [self.token])}, {})
@@ -409,7 +415,7 @@ class GitHubScanner:
             return default
         try:
             return max(0, int(value))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default
 
     @staticmethod

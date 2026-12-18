@@ -12,7 +12,7 @@ import re
 import sys
 from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Set, Tuple
 
-from scripts.security_utils import sanitize_hex_color, validate_safe_regex
+from scripts.security_utils import deterministic_id, sanitize_hex_color, validate_safe_regex
 
 _TOKEN_RE = re.compile(r"\b[a-z0-9_\-]+\b")
 _SPLIT_RE = re.compile(r"[-_]+")
@@ -256,17 +256,23 @@ class RepositoryClusterer:
         Determine the best thematic cluster for a single repository.
         Returns cluster metadata dictionary.
         """
-        name = repo.get("name", "").lower()
+        name = str(repo.get("name") or "").lower()
 
         # Custom user rules from config take highest precedence over keyword scoring
         for compiled_pattern, rule in self._compiled_custom_rules:
             if compiled_pattern.search(name):
                 return self._build_custom_cluster(rule)
 
-        description = (repo.get("description") or "").lower()
-        readme = (repo.get("readme_summary") or "").lower()
-        topics = [t.lower() for t in repo.get("topics", [])]
-        lang = repo.get("primary_language", "")
+        description = str(repo.get("description") or "").lower()
+        readme = str(repo.get("readme_summary") or "").lower()
+        raw_topics = repo.get("topics")
+        topics = (
+            [str(t).lower() for t in raw_topics if isinstance(t, (str, int)) and not isinstance(t, bool)]
+            if isinstance(raw_topics, list)
+            else []
+        )
+        raw_lang = repo.get("primary_language")
+        lang = raw_lang if isinstance(raw_lang, str) else ""
 
         tokens = self._tokenize(f"{name} {' '.join(topics)}")
         desc_tokens = self._tokenize(f"{description} {readme}")
@@ -304,7 +310,9 @@ class RepositoryClusterer:
         cluster_map: Dict[str, Dict[str, Any]] = {}
         classified_repos: List[Dict[str, Any]] = []
 
-        for repo in repositories:
+        for idx, repo in enumerate(repositories):
+            if not isinstance(repo, dict):
+                continue
             cluster = self.classify_repository(repo)
             cid = cluster["id"]
             cdata = cluster_map.get(cid)
@@ -323,19 +331,28 @@ class RepositoryClusterer:
                 cluster_map[cid] = cdata
 
             repo_copy = dict(repo)
+            repo_id = repo_copy.get("id")
+            if repo_id is None or isinstance(repo_id, (bool, list, dict)):
+                repo_id = deterministic_id(str(repo_copy.get("full_name") or repo_copy.get("name") or f"repo-{idx}"))
+                repo_copy["id"] = repo_id
             repo_copy["cluster_id"] = cid
             repo_copy["cluster_name"] = cdata["name"]
             repo_copy["cluster_color"] = cdata["color"]
 
-            cdata["repositories"].append(repo_copy["id"])
-            cdata["total_stars"] += repo_copy.get("stars", 0)
-            cdata["languages"][repo_copy.get("primary_language", "Other")] += 1
+            cdata["repositories"].append(repo_id)
+            raw_stars = repo_copy.get("stars", 0)
+            if isinstance(raw_stars, int) and not isinstance(raw_stars, bool) and raw_stars > 0:
+                cdata["total_stars"] += raw_stars
+            raw_lang = repo_copy.get("primary_language")
+            cdata["languages"][raw_lang if isinstance(raw_lang, str) and raw_lang else "Other"] += 1
 
-            for tech in repo_copy.get("tech_stack", []):
-                if isinstance(tech, str):
-                    stripped = tech.strip()
-                    if stripped:
-                        cdata["tech_counts"][stripped] += 1
+            raw_tech = repo_copy.get("tech_stack")
+            if isinstance(raw_tech, list):
+                for tech in raw_tech:
+                    if isinstance(tech, str):
+                        stripped = tech.strip()
+                        if stripped:
+                            cdata["tech_counts"][stripped] += 1
 
             classified_repos.append(repo_copy)
 

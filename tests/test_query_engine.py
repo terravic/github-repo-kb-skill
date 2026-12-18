@@ -80,6 +80,24 @@ class TestRepositoryQueryEngine(unittest.TestCase):
         self.assertFalse(res_ai["matched"])
         self.assertEqual(res_ai["available_domains"], [])
 
+    def test_explicit_missing_or_empty_kb_path_fails_closed_and_malformed_kb_safe(self):
+        with self.assertRaises(FileNotFoundError):
+            RepositoryQueryEngine(kb_path=os.path.join(REPO_ROOT, "does_not_exist_kb.json"))
+        with self.assertRaises(ValueError):
+            RepositoryQueryEngine(kb_path="")
+
+        malformed_engine = RepositoryQueryEngine(knowledge_base={
+            "clusters": None,
+            "repositories": [
+                {"id": 1, "name": None, "description": "OAuth2 login service", "topics": None, "tech_stack": None, "cluster_name": "Security"},
+                "not-a-dict",
+            ],
+        })
+        res = malformed_engine.query("oauth2 login", top_k=0)
+        self.assertTrue(res["matched"])
+        self.assertEqual(len(res["candidates"]), 1)
+        self.assertFalse(malformed_engine.query(None)["matched"])  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

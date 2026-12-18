@@ -86,7 +86,7 @@ class DashboardGenerator:
     @staticmethod
     def _safe_json_for_script(data: Any) -> str:
         """Serialize JSON safely for embedding inside <script type='application/json'>."""
-        return json.dumps(data, ensure_ascii=False).translate(_SCRIPT_JSON_TRANS)
+        return json.dumps(data, ensure_ascii=False, allow_nan=False).translate(_SCRIPT_JSON_TRANS)
 
     @staticmethod
     def _csp_sha256(script_body: str) -> str:
@@ -1988,17 +1988,43 @@ class DashboardGenerator:
       }
     }
 
+    function resetFiltersForDataset() {
+      activeClusterFilter = 'all';
+      activeEdgeFilter = 'all';
+      activeSearchQuery = '';
+      activeMatrixPair = null;
+      hoveredNodeId = null;
+      repoSortCol = 0;
+      repoSortAsc = true;
+
+      const edgeSelect = document.getElementById('graph-edge-filter');
+      if (edgeSelect) edgeSelect.value = 'all';
+      const searchInput = document.getElementById('graph-search');
+      if (searchInput) searchInput.value = '';
+      const tableSearch = document.getElementById('repo-table-search');
+      if (tableSearch) tableSearch.value = '';
+      const repoTable = document.getElementById('repo-data-table');
+      if (repoTable && repoTable.querySelectorAll) {
+        repoTable.querySelectorAll('thead th[aria-sort]').forEach(th => th.setAttribute('aria-sort', 'none'));
+      }
+      const matcherArea = document.getElementById('matcher-result-area');
+      if (matcherArea) {
+        matcherArea.innerHTML = '<div style="text-align: center; color: var(--text-dim); padding: 30px; font-size: 0.88rem;">Type a capability request above or select a suggestion chip to find the best-suited repository.</div>';
+      }
+    }
+
     function refreshAllViews() {
       cachedNormalizedRepos = null;
       cachedNormalizedSource = null;
       tooltipMetrics = null;
+      resetFiltersForDataset();
+      populateDropdowns();
       resetSidebarDrawer();
       renderMetricSummary();
       initGraph();
       renderClusterCards();
       renderRepoTable();
       renderMatrix();
-      populateDropdowns();
       rawJsonDirty = true;
       const rawTab = document.getElementById('tab-raw');
       if (rawTab && rawTab.classList && rawTab.classList.contains('active')) {
@@ -2528,7 +2554,15 @@ class DashboardGenerator:
       d3.select('#graph-svg').selectAll('g, defs').remove();
 
       rawNodes = (KB_DATA.graph && KB_DATA.graph.nodes ? KB_DATA.graph.nodes : []).map(d => Object.assign({}, d));
-      rawLinks = (KB_DATA.graph && KB_DATA.graph.links ? KB_DATA.graph.links : []).map(d => Object.assign({}, d));
+      const validNodeById = new Map(rawNodes.map(n => [String(n.id), n]));
+      rawLinks = (KB_DATA.graph && KB_DATA.graph.links ? KB_DATA.graph.links : [])
+        .filter(l => l && validNodeById.has(getEndpointId(l.source)) && validNodeById.has(getEndpointId(l.target)))
+        .map(l => {
+          const copy = Object.assign({}, l);
+          copy.source = validNodeById.get(getEndpointId(l.source)).id;
+          copy.target = validNodeById.get(getEndpointId(l.target)).id;
+          return copy;
+        });
       currentZoomTransform = d3.zoomIdentity;
       lastScaleApplied = null;
       lastFocusKey = null;
@@ -3985,7 +4019,7 @@ class DashboardGenerator:
       if (!container) return;
       const clusters = KB_DATA.clusters || [];
       const repos = KB_DATA.repositories || [];
-      const repoMap = new Map(repos.map(r => [r.id, r]));
+      const repoMap = new Map(repos.map(r => [String(r.id), r]));
 
       container.innerHTML = clusters.map((c, idx) => {
         const safeColor = sanitizeColor(c.color, '#3B82F6');
@@ -4011,7 +4045,7 @@ class DashboardGenerator:
             <div style="font-size: 0.76rem; text-transform: uppercase; color: var(--text-dim); margin-bottom: 6px;">Repositories (Select to inspect):</div>
             <div style="display: flex; flex-direction: column; gap: 6px;">
               ${(c.repositories || []).map(rid => {
-                const r = repoMap.get(rid);
+                const r = repoMap.get(String(rid));
                 if (!r) return '';
                 return `<button type="button" class="cluster-repo-item" data-focus-node="${escapeHtml(String(r.id))}">
                   <span style="font-family: var(--font-mono);">${escapeHtml(r.name)}</span>
@@ -4331,9 +4365,9 @@ class DashboardGenerator:
           : [];
         const name = String(r.name || 'unnamed-repo').slice(0, 256);
         const rawDesc = String(r.description || 'No description provided.').slice(0, 4096);
-        const safeId = (typeof r.id === 'number' && Number.isFinite(r.id)) || (typeof r.id === 'string' && r.id.length <= 128)
+        const safeId = (typeof r.id === 'number' && Number.isFinite(r.id))
           ? r.id
-          : (i + 1);
+          : (typeof r.id === 'string' && r.id.trim() && r.id.length <= 128 ? r.id.trim() : (i + 1));
         const safeLang = String(r.language || r.primary_language || 'Other').slice(0, 128);
 
         const nameTopicTokens = tokenizeForCluster(`${name} ${topics.join(' ')}`);
@@ -4560,16 +4594,22 @@ class DashboardGenerator:
       const viewer = document.getElementById('raw-json-viewer');
       if (!viewer) return;
       viewer.select();
-      try {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(viewer.value);
-        } else {
-          document.execCommand('copy');
-        }
-      } catch (e) {
-        try { document.execCommand('copy'); } catch (_) {}
+      const fallbackCopy = () => {
+        try {
+          if (document.execCommand && document.execCommand('copy')) {
+            showToast('JSON copied to clipboard!');
+            return;
+          }
+        } catch (_) {}
+        showToast('Clipboard copy unavailable; JSON is selected for manual copy.');
+      };
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        Promise.resolve(navigator.clipboard.writeText(viewer.value))
+          .then(() => showToast('JSON copied to clipboard!'))
+          .catch(() => fallbackCopy());
+      } else {
+        fallbackCopy();
       }
-      showToast('JSON copied to clipboard!');
     }
 
     function exportDataJson() {

@@ -20,18 +20,18 @@ This document defines the visual, structural, security, and accessibility specif
 
 - **Self-Contained Single File (`output/dashboard.html`)**: Emitted as a standalone HTML5 document containing inline CSS, embedded JSON payload (`<script id="kb-data" type="application/json">`), vendored `scripts/vendor/d3.v7.min.js` (`7.9.0`), and the client-side application script.
 - **Offline-First Execution**: Loads with zero external network requests. All graph physics, filtering, sorting, repository capability matching, and JSON exports execute locally in browser memory.
-- **Hash-Locked Content Security Policy (CSP) & Hosting Headers**: Enforces `default-src 'none'`, exact `sha256` hashes in `script-src` for both the vendored D3.js block and the application script block, `style-src 'unsafe-inline'`, `connect-src https://api.github.com`, `img-src 'self' data:`, `font-src 'none'`, `object-src 'none'`, `base-uri 'none'`, and `form-action 'none'`. When serving `dashboard.html` over an HTTPS web server, operators should also set HTTP response headers `Strict-Transport-Security: max-age=63072000; includeSubDomains; preload`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Opener-Policy: same-origin`, and restrictive `Access-Control-Allow-Origin` rules.
-- **Zero Client-Side Storage**: Sets zero HTTP or JavaScript cookies (`document.cookie`) and makes zero accesses to `localStorage`, `sessionStorage`, or `IndexedDB`. Active theme and filter states exist exclusively in DOM memory for the current session.
+- **Hash-Locked Content Security Policy (CSP) & Hosting Headers**: Enforces `default-src 'none'`, exact `sha256` hashes in `script-src` for all three executable script blocks (the anti-FOUC theme initializer, the vendored D3.js block, and the application script block), `style-src 'unsafe-inline'`, `connect-src https://api.github.com`, `img-src 'self' data:`, `font-src 'none'`, `object-src 'none'`, `base-uri 'none'`, and `form-action 'none'`. When serving `dashboard.html` over an HTTPS web server, operators should also set HTTP response headers `Strict-Transport-Security: max-age=63072000; includeSubDomains; preload`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Opener-Policy: same-origin`, and restrictive `Access-Control-Allow-Origin` rules.
+- **Zero Cookies & Minimal Local Preference Storage**: Sets zero HTTP or JavaScript cookies (`document.cookie`) and makes zero accesses to `sessionStorage` or `IndexedDB`. Uses a single functional `localStorage` key (`github-repo-kb-theme`) exclusively to persist the selected UI theme (`light`, `dark`, or `system`) with graceful in-memory fallback when browser storage is unavailable. Filter states exist exclusively in DOM memory for the current session.
 - **User-Triggered Live Scanning**: Outbound network requests occur only when the user invokes **Scan Address** or selects a live preset (`pallets`, `fastapi`), sending anonymous `GET` requests (`credentials: 'omit'`, `referrerPolicy: 'no-referrer'`) strictly to `https://api.github.com`.
 - **Embedded Webview and Browser Support**: Renders inside standalone web browsers as well as sandboxed iframes and embedded webviews without external build steps or server dependencies.
 
 ---
 
-## 3. Dark and Light Theme Specifications
+## 3. Light, Dark, and System Theme Specifications
 
-The dashboard supports a default **Dark** theme and a high-contrast **Light** theme controlled via the `data-theme` attribute on `<html>` (`data-theme="dark"` or `data-theme="light"`).
+The dashboard supports a 3-way **Light**, **Dark**, and **System** (`prefers-color-scheme`) theme selector controlled via the `data-theme` attribute on `<html>` (`data-theme="dark"` or `data-theme="light"`, with light-mode tokens scoped strictly to `:root[data-theme="light"]`).
 
-- **Theme Control (`#btn-toggle-theme`)**: A single text button (`Theme`) in the header toggles between Dark and Light modes, updates `aria-pressed` (`true` when Light is active, `false` when Dark is active), updates `aria-label` (`Switch to light theme` / `Switch to dark theme`), and re-renders active D3 SVG graph strokes and label halos immediately.
+- **Theme Control (`#themeSelector`)**: An icon-only 3-way segmented control (`#themeBtnLight`, `#themeBtnDark`, `#themeBtnSystem`) in the header with explicit `aria-label` and `title` attributes (`Light theme`, `Dark theme`, `System theme`), `aria-pressed` state, live `prefers-color-scheme` tracking in System mode, an anti-FOUC `<head>` initializer, single-key `localStorage` persistence (`github-repo-kb-theme`), and immediate D3 SVG graph stroke/halo re-rendering.
 - **Color Tokens (Verified >= 4.5:1 Text Contrast Across Default, Elevated, and Hover States; >= 3.0:1 UI Border Contrast)**:
 
 | Token | Dark Theme (`data-theme="dark"`) | Light Theme (`data-theme="light"`) | Role |
@@ -58,7 +58,7 @@ The dashboard supports a default **Dark** theme and a high-contrast **Light** th
 1. **Header Bar (`<header class="topbar">`)**:
    - Single page `<h1>` (`Repository Architecture Dashboard`) and active target URL subtitle.
    - Public GitHub target search input (`#scan-target-input`) and `Scan Address` button.
-   - Dataset preset selector (`current`, `synthetic`, `pallets`, `fastapi`), `Theme` button, `Export JSON` button, and `Print View` button.
+   - Dataset preset selector (`current`, `synthetic`, `pallets`, `fastapi`), 3-way Light / Dark / System theme selector (`#themeSelector`), `Export JSON` button, and `Print View` button.
 2. **Metric Summary Grid (`#metric-summary-container`)**:
    - Responsive auto-fit summary cards displaying Total Repositories, Domain Clusters, Graph Relationships (with cross-cluster edge subtext), Aggregate Stars, and Hub Architectures.
 3. **Six-Tab Main Workspace (`<main id="main-content">` with `<nav aria-label="Dashboard view navigation">`)**:
@@ -111,6 +111,6 @@ Each thematic domain cluster maps to a consistent hex accent used for graph node
 
 1. Does `scripts/cli.py` generate a self-contained `output/dashboard.html` with vendored `d3.v7.min.js` (`7.9.0`) verified against its pinned SHA-256 checksum?
 2. Does `output/dashboard.html` enforce a hash-locked CSP without `'unsafe-inline'` or `'unsafe-eval'` in `script-src`, plus `Referrer-Policy: no-referrer` and zero inline event handlers?
-3. Does `output/dashboard.html` load offline with zero external network requests, zero cookies, and zero `localStorage` or `sessionStorage` writes?
+3. Does `output/dashboard.html` load offline with zero external network requests, zero cookies, and strictly functional `localStorage` usage limited to the `github-repo-kb-theme` UI preference key?
 4. Do Dark and Light themes pass WCAG 2.2 AA contrast ratios (`>= 4.5:1` text, `>= 3.0:1` UI borders and focus rings) and re-render graph styling when toggled?
 5. Do keyboard navigation, ARIA tablist controls, focusable graph nodes, and `320px` viewport reflow pass automated verification in `tests/test_security_and_a11y.py` and `scripts/ci_security_check.py`?

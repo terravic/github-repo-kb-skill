@@ -150,6 +150,10 @@ class TestDashboardGenerator(unittest.TestCase):
         with open(dash_path, "r", encoding="utf-8") as f:
             html_out = f.read()
         self.assertIn("Repository Architecture Dashboard", html_out)
+        with self.assertRaises(ValueError):
+            DashboardGenerator._safe_json_for_script({"bad": float("nan")})
+        with self.assertRaises(ValueError):
+            DashboardGenerator._safe_json_for_script({"bad": float("inf")})
 
     def _run_node_probe(self, dash_path: str, probe_body: str, label: str) -> None:
         node_bin = shutil.which("node")
@@ -175,6 +179,8 @@ const assertEq = (a, b, msg) => {
             [node_bin, "-e", preamble + probe_body, dash_path],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(
@@ -415,6 +421,57 @@ assertEq(liveKb.graph.nodes.filter(n => n.is_hub).map(n => n.name), liveKb.graph
   ctx.onPresetChange('current');
   const currKb = vm.runInContext('KB_DATA', ctx);
   assertEq(currKb.metadata.owner, 'live-org', 'current preset restores live-org');
+
+  // 6. classifyClientRepos trims/rejects whitespace IDs; renderClusterCards matches string/numeric IDs
+  const classified = ctx.classifyClientRepos('acme', [
+    { id: '   ', name: 'blank-id-repo', language: 'Go' },
+    { id: '  str-id  ', name: 'trimmed-id-repo', language: 'Go' },
+  ]);
+  assertEq(classified[0].id, 1, 'whitespace-only ID falls back to index');
+  assertEq(classified[1].id, 'str-id', 'string ID trimmed');
+
+  mkEl('cluster-cards-container');
+  vm.runInContext(`
+    KB_DATA = {
+      clusters: [{ id: 'c1', name: 'Domain', description: 'd', color: '#3B82F6', repo_count: 1, total_stars: 1, repositories: ['1'] }],
+      repositories: [{ id: 1, name: 'numeric-id-repo', primary_language: 'Go' }],
+      graph: { nodes: [], links: [] }
+    };
+  `, ctx);
+  ctx.renderClusterCards();
+  assert(elements['cluster-cards-container'].innerHTML.includes('numeric-id-repo'), 'renderClusterCards matches string/number IDs');
+
+  // 7. resetFiltersForDataset resets stale graph/table filters and matcher results
+  mkEl('graph-edge-filter', { value: 'depends_on' });
+  mkEl('graph-search', { value: 'stale' });
+  elements['repo-table-search'].value = 'stale';
+  elements['matcher-result-area'].innerHTML = '<div>stale match</div>';
+  vm.runInContext(`
+    activeClusterFilter = 'medical-healthcare';
+    activeEdgeFilter = 'depends_on';
+    activeSearchQuery = 'stale';
+    activeMatrixPair = { src: 'a', tgt: 'b' };
+  `, ctx);
+  ctx.resetFiltersForDataset();
+  assertEq(vm.runInContext('activeClusterFilter', ctx), 'all', 'activeClusterFilter reset');
+  assertEq(vm.runInContext('activeEdgeFilter', ctx), 'all', 'activeEdgeFilter reset');
+  assertEq(vm.runInContext('activeSearchQuery', ctx), '', 'activeSearchQuery reset');
+  assertEq(vm.runInContext('activeMatrixPair', ctx), null, 'activeMatrixPair reset');
+  assertEq(elements['graph-search'].value, '', 'graph-search DOM input reset');
+  assertEq(elements['repo-table-search'].value, '', 'repo-table-search DOM input reset');
+  assert(!elements['matcher-result-area'].innerHTML.includes('stale match'), 'stale matcher result cleared');
+
+  // 8. copyRawJson falls back to execCommand when clipboard.writeText rejects asynchronously
+  let execCopyCalled = false;
+  let lastToast = '';
+  mkEl('raw-json-viewer', { value: '{"ok":true}', select() {} });
+  ctx.navigator = { clipboard: { writeText: () => Promise.reject(new Error('file:// blocked')) } };
+  ctx.document.execCommand = (cmd) => { if (cmd === 'copy') { execCopyCalled = true; return true; } return false; };
+  vm.runInContext('showToast = (m) => { __lastToast = m; };', Object.assign(ctx, { __lastToast: '' }));
+  ctx.copyRawJson();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert(execCopyCalled, 'copyRawJson fell back to document.execCommand on async rejection');
+  assertEq(ctx.__lastToast, 'JSON copied to clipboard!', 'copyRawJson reported fallback copy success');
 })().catch(err => { console.error(err); process.exit(1); });
 """
         self._run_node_probe(dash_path, js_probe, "Dashboard JS runtime assertions")

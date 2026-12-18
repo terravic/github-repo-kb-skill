@@ -71,16 +71,26 @@ class _IndexedRepo(NamedTuple):
 
 
 def _index_repo(repo: Dict[str, Any]) -> _IndexedRepo:
-    repo_name = repo.get("name", "").lower()
+    repo_name = str(repo.get("name") or "").lower()
+    raw_topics = repo.get("topics")
+    raw_tech = repo.get("tech_stack")
     return _IndexedRepo(
         repo=repo,
         name=repo_name,
-        desc=(repo.get("description") or "").lower(),
-        readme=(repo.get("readme_summary") or "").lower(),
-        lang=(repo.get("primary_language") or "").lower(),
-        topics=frozenset(t.lower() for t in repo.get("topics", [])),
-        tech_stack=frozenset(t.lower() for t in repo.get("tech_stack", [])),
-        cluster_name=(repo.get("cluster_name") or "").lower(),
+        desc=str(repo.get("description") or "").lower(),
+        readme=str(repo.get("readme_summary") or "").lower(),
+        lang=str(repo.get("primary_language") or "").lower(),
+        topics=frozenset(
+            str(t).lower()
+            for t in (raw_topics if isinstance(raw_topics, list) else ())
+            if isinstance(t, (str, int)) and not isinstance(t, bool)
+        ),
+        tech_stack=frozenset(
+            str(t).lower()
+            for t in (raw_tech if isinstance(raw_tech, list) else ())
+            if isinstance(t, (str, int)) and not isinstance(t, bool)
+        ),
+        cluster_name=str(repo.get("cluster_name") or "").lower(),
         name_parts=frozenset((*repo_name.split("-"), *repo_name.split("_"), repo_name)),
     )
 
@@ -156,13 +166,17 @@ class RepositoryQueryEngine:
 
         if knowledge_base is not None:
             self._set_kb(knowledge_base)
-        elif kb_path and os.path.isfile(kb_path):
+        elif kb_path is not None:
             self.load_kb_file(kb_path)
 
     def _set_kb(self, kb_data: Dict[str, Any]) -> None:
+        if not isinstance(kb_data, dict):
+            raise ValueError("Knowledge base JSON root must be an object.")
         self.kb = kb_data
-        self.repositories = self.kb.get("repositories", [])
-        self.clusters = self.kb.get("clusters", [])
+        raw_repos = self.kb.get("repositories")
+        self.repositories = [r for r in raw_repos if isinstance(r, dict)] if isinstance(raw_repos, list) else []
+        raw_clusters = self.kb.get("clusters")
+        self.clusters = raw_clusters if isinstance(raw_clusters, list) else []
 
         # Auto-cluster if loaded from raw fixture lacking cluster assignments
         if self.repositories and (not self.clusters or not self.repositories[0].get("cluster_name")):
@@ -295,6 +309,11 @@ class RepositoryQueryEngine:
         Evaluate user query against all repositories in the knowledge base.
         Returns match status, best suited repository, candidates, and reasoning.
         """
+        if not isinstance(user_query, str):
+            return _no_match_response(
+                "",
+                "Query string is empty. Please describe the program or software capability you are looking for.",
+            )
         cleaned_query = user_query.strip().lower()
         if not cleaned_query:
             return _no_match_response(
@@ -339,7 +358,8 @@ class RepositoryQueryEngine:
             if scored is not None:
                 scored_results.append(scored)
 
-        top_results = heapq.nlargest(max(top_k, 1), scored_results, key=lambda r: r.score)
+        effective_top_k = max(top_k, 1)
+        top_results = heapq.nlargest(effective_top_k, scored_results, key=lambda r: r.score)
 
         if not top_results or top_results[0].score < min_score_threshold:
             available_domains = [
@@ -357,7 +377,7 @@ class RepositoryQueryEngine:
                 available_domains=available_domains,
             )
 
-        candidates = [_format_candidate(item) for item in top_results[:top_k]]
+        candidates = [_format_candidate(item) for item in top_results[:effective_top_k]]
         best = top_results[0]
         best_candidate = candidates[0] if candidates else _format_candidate(best)
         confidence = best_candidate["confidence"]

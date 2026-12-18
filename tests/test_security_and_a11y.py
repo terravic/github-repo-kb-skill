@@ -831,6 +831,8 @@ class TestSecurityAndAccessibility(unittest.TestCase):
             env=clean_env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
 
@@ -922,6 +924,37 @@ class TestSecurityAndAccessibility(unittest.TestCase):
 
         proc_query_empty = self._run_cli("--query", "auth", "--output-dir", "", cwd=isolated_cwd)
         self.assertNotEqual(proc_query_empty.returncode, 0)
+
+        # Explicit --config must fail closed on missing file for --query, --erase-user, --export-user
+        for extra_args in (
+            ("--query", "auth"),
+            ("--erase-user", "victim-org"),
+            ("--export-user", "victim-org"),
+        ):
+            with self.subTest(explicit_missing_config=extra_args):
+                proc_bad_cfg = self._run_cli("--config", missing_cfg, *extra_args, cwd=isolated_cwd)
+                self.assertNotEqual(proc_bad_cfg.returncode, 0)
+
+        # Explicit --config output.output_dir is honored by --query, --export-user, and --erase-user
+        cfg_sub_out = os.path.join(self.temp_dir, "cfg_sub_out")
+        os.makedirs(cfg_sub_out, exist_ok=True)
+        with open(os.path.join(cfg_sub_out, "knowledge_base.json"), "w", encoding="utf-8") as f:
+            json.dump(sample_kb, f)
+        cfg_for_ops = os.path.join(self.temp_dir, "ops_cfg.json")
+        with open(cfg_for_ops, "w", encoding="utf-8") as f:
+            json.dump({"output": {"output_dir": "cfg_sub_out"}}, f)
+
+        proc_cfg_q = self._run_cli("--config", cfg_for_ops, "--query", "oauth2 auth")
+        self.assertEqual(proc_cfg_q.returncode, 0, proc_cfg_q.stderr)
+        self.assertIn("auth-service", proc_cfg_q.stdout)
+
+        proc_cfg_exp = self._run_cli("--config", cfg_for_ops, "--export-user", "victim-org")
+        self.assertEqual(proc_cfg_exp.returncode, 0, proc_cfg_exp.stderr)
+        self.assertIn("auth-service", proc_cfg_exp.stdout)
+
+        proc_cfg_erase = self._run_cli("--config", cfg_for_ops, "--erase-user", "victim-org")
+        self.assertEqual(proc_cfg_erase.returncode, 0, proc_cfg_erase.stderr)
+        self.assertFalse(os.path.exists(os.path.join(cfg_sub_out, "knowledge_base.json")))
 
     def test_validate_path_safe_blocks_symlink_dir_with_trailing_slash(self):
         real_dir = os.path.join(self.temp_dir, "real_target")
@@ -1057,6 +1090,29 @@ class TestSecurityAndAccessibility(unittest.TestCase):
         self.assertEqual(parsed_missing["record_count"], 0)
         self.assertEqual(parsed_missing["records"], [])
 
+        # Empty or non-string export format fails closed
+        for bad_fmt in ("", "   ", 123, None):
+            with self.subTest(bad_fmt=bad_fmt):
+                with self.assertRaises(ValueError):
+                    export_user_data("ghost", output_dir=empty_dir, fmt=bad_fmt)  # type: ignore[arg-type]
+
+        # Malformed non-dict entries in knowledge_base.json do not trigger false-positive purge
+        malformed_dir = os.path.join(self.temp_dir, "malformed_purge")
+        os.makedirs(malformed_dir, exist_ok=True)
+        malformed_kb = os.path.join(malformed_dir, "knowledge_base.json")
+        with open(malformed_kb, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "metadata": {"owner": "other-org"},
+                    "repositories": [None, "junk", {"id": 1, "name": "keep", "full_name": "other-org/keep"}],
+                },
+                f,
+            )
+        noop_purge = deleteUserData("unrelated-user", output_dir=malformed_dir)
+        self.assertFalse(noop_purge["purged"])
+        self.assertEqual(noop_purge["deleted_repositories"], 0)
+        self.assertTrue(os.path.isfile(malformed_kb))
+
         # CSV export neutralizes spreadsheet formula payloads
         csv_dir = os.path.join(self.temp_dir, "csv_inj")
         os.makedirs(csv_dir, exist_ok=True)
@@ -1121,6 +1177,22 @@ class TestSecurityAndAccessibility(unittest.TestCase):
                 write_text_safe(err_file, "data")
             m_close.assert_not_called()
 
+        # write_text_safe adds O_BINARY on Windows so CRT text mode never emits CRLF
+        bin_file = os.path.join(self.temp_dir, "bin_flag.txt")
+        fake_bin_handle = mock.MagicMock()
+        fake_bin_handle.__enter__.return_value = fake_bin_handle
+        with mock.patch("scripts.security_utils.os.O_BINARY", 0x8000, create=True), mock.patch(
+            "os.open", return_value=777
+        ) as m_open, mock.patch("os.fdopen", return_value=fake_bin_handle):
+            write_text_safe(bin_file, "a\nb\n")
+            passed_flags = m_open.call_args[0][1]
+            self.assertTrue(passed_flags & 0x8000)
+
+        # load_json_limited maps Windows PermissionError on directories to FileNotFoundError
+        with mock.patch("builtins.open", side_effect=PermissionError("Access denied")):
+            with self.assertRaises(FileNotFoundError):
+                load_json_limited(self.temp_dir)
+
         # Windows protected dirs enforced when os.name == 'nt'
         win_root = os.path.join(self.temp_dir, "FakeWindows")
         os.makedirs(win_root, exist_ok=True)
@@ -1148,6 +1220,8 @@ class TestSecurityAndAccessibility(unittest.TestCase):
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(

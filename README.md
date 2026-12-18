@@ -94,7 +94,7 @@ All project files are organized relative to the repository root directory:
 |-- docs/
 |   `-- legal/
 |       |-- ACCESSIBILITY_STATEMENT.md     # WCAG 2.2 AA accessibility statement template
-|       |-- COOKIE_AND_STORAGE_POLICY.md   # Zero-cookie and zero-storage disclosure template
+|       |-- COOKIE_AND_STORAGE_POLICY.md   # Zero-cookie and local theme-preference disclosure template
 |       |-- PRIVACY_POLICY.md              # Privacy policy template for operators
 |       |-- REFUND_POLICY.md               # Refund and cancellation policy template for operators
 |       |-- ROPA_AND_GOVERNANCE.md         # Record of processing activities and governance template
@@ -347,7 +347,7 @@ When `output/dashboard.html` opens in your web browser or assistant preview pane
 
 `output/dashboard.html` is structured for direct rendering inside standard web browsers and sandboxed agent webviews or iframes:
 - **Zero Build Step or Backend Server**: Pure HTML5, CSS custom properties, vanilla JavaScript, and inline vendored D3.js v7.9.0.
-- **Offline-First Operation**: Loads with zero outbound network requests, zero external CDN dependencies, zero cookies, and zero browser storage writes.
+- **Offline-First Operation**: Loads with zero outbound network requests, zero external CDN dependencies, zero cookies, and strictly local UI theme preference storage (`github-repo-kb-theme`).
 - **Client-Side Live Scanner**: Includes a hardened public GitHub URL scanner (`api.github.com` only, `credentials: 'omit'`, `referrerPolicy: 'no-referrer'`).
 - **Responsive Layout**: Reflows cleanly across desktop viewports, narrow side panes, and `320px` mobile widths.
 
@@ -635,7 +635,7 @@ The generated standalone dashboard (`output/dashboard.html`) includes the follow
 1. **Top Action & Ingestion Bar**:
    - Live public GitHub URL input and `Scan Address` button.
    - Dataset preset selector (`current`, `synthetic`, `pallets`, `fastapi`).
-   - Dark / Light theme button (`Theme`).
+   - 3-way icon-only Light / Dark / System theme selector (`#themeSelector`).
    - `Export JSON` and `Print View` buttons.
 2. **Metric Summary Cards**:
    - Live counts for Total Repositories, Domain Clusters, Graph Relationships (with cross-cluster edge subtext), Aggregate Stars, and Hub Architectures.
@@ -661,7 +661,7 @@ The generated standalone dashboard (`output/dashboard.html`) includes the follow
 - **No PHI/PII**: Sample datasets in `examples/` and test suites use synthetic, fictional repository names and descriptions. This tool is not designed or certified to store or process Protected Health Information (PHI) or Personally Identifiable Information (PII).
 - **Data Erasure & Portability (`GDPR Art. 17 & Art. 20`)**: Operators can permanently purge individual GitHub account metadata across `output/` via `python3 scripts/cli.py --erase-user <handle>` (`deleteUserData`) or export structured records in JSON/CSV via `python3 scripts/cli.py --export-user <handle> --export-format json|csv`.
 - **Token Protection & Sanitization**: Use `GITHUB_TOKEN` with a Fine-grained Personal Access Token (Metadata: Read-only). Tokens are redacted from error logs, transmitted only over HTTPS (`TLS >= 1.2`) to `https://api.github.com`, and never persisted to output files.
-- **Offline-First & Hardened Dashboard**: D3.js v7.9.0 is vendored locally with SHA-256 verification. Generated `dashboard.html` enforces a hash-locked Content Security Policy (`script-src 'sha256-...'`), `Referrer-Policy: no-referrer`, zero cookies or browser storage, and zero outbound requests on load. When hosting `dashboard.html` on a web server, configure `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Opener-Policy: same-origin`, and restrictive CORS headers.
+- **Offline-First & Hardened Dashboard**: D3.js v7.9.0 is vendored locally with SHA-256 verification. Generated `dashboard.html` enforces a hash-locked Content Security Policy (`script-src 'sha256-...'`), `Referrer-Policy: no-referrer`, zero cookies (storing only the local UI theme preference in `localStorage`), and zero outbound requests on load. When hosting `dashboard.html` on a web server, configure `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Opener-Policy: same-origin`, and restrictive CORS headers.
 - **WCAG 2.2 AA Accessibility**: Full keyboard navigation (skip link, semantic `<header>`/`<nav>`/`<main>`/`<aside>`/`<footer>` landmarks, ARIA tablist, focusable graph nodes, semantic buttons and tables), explicit text role tags (`[HUB]`, `[BRIDGE]`), verified Dark and Light contrast ratios across default and hover states, `prefers-reduced-motion` support, and `320px` responsive reflow.
 - **Project Documentation & Governance**:
   - [SECURITY_AUDIT.md](SECURITY_AUDIT.md) - Security, sanitization, privacy, and WCAG 2.2 AA audit findings register

@@ -75,9 +75,11 @@ class KnowledgeGraphBuilder:
         """
         edges: List[Dict[str, Any]] = []
 
-        repo_by_name: Dict[str, Dict[str, Any]] = {
-            r["name"].lower(): r for r in repositories
-        }
+        repo_by_name: Dict[str, Dict[str, Any]] = {}
+        for r in repositories:
+            r_name = str(r.get("name") or "").lower()
+            if r_name:
+                repo_by_name[r_name] = r
         repo_by_id: Dict[Any, Dict[str, Any]] = {
             r["id"]: r for r in repositories
         }
@@ -171,7 +173,7 @@ class KnowledgeGraphBuilder:
         core_platform_repos: List[Dict[str, Any]] = []
 
         for r in repositories:
-            r_name = r["name"].lower()
+            r_name = str(r.get("name") or "").lower()
             r_cluster = r.get("cluster_id")
             if r_cluster == "core-platform":
                 core_platform_repos.append(r)
@@ -188,11 +190,15 @@ class KnowledgeGraphBuilder:
 
         for repo in repositories:
             repo_id = repo["id"]
-            repo_name = repo["name"].lower()
+            repo_display_name = str(repo.get("name") or f"repo-{repo_id}")
+            repo_name = repo_display_name.lower()
             repo_cluster = repo.get("cluster_id")
-            repo_desc = (repo.get("description") or "").lower()
+            repo_desc = str(repo.get("description") or "").lower()
 
-            for raw_dep in repo.get("dependencies", []):
+            raw_deps = repo.get("dependencies")
+            for raw_dep in raw_deps if isinstance(raw_deps, list) else ():
+                if not isinstance(raw_dep, str):
+                    continue
                 dep = raw_dep.lower()
                 matched_target = repo_by_name.get(dep) or repo_by_name.get(dep.split("/")[-1])
                 if matched_target:
@@ -201,7 +207,7 @@ class KnowledgeGraphBuilder:
                         target_id=matched_target["id"],
                         rel_type=_REL_DEPENDS_ON,
                         label="Depends on",
-                        description=f"{repo['name']} imports and depends on {matched_target['name']}.",
+                        description=f"{repo_display_name} imports and depends on {matched_target.get('name', matched_target['id'])}.",
                         weight=2.5,
                     )
 
@@ -224,7 +230,7 @@ class KnowledgeGraphBuilder:
                         target_id=other_repo["id"],
                         rel_type=_REL_INTEGRATES_WITH,
                         label="Integrates with",
-                        description=f"{repo['name']} references and integrates with {other_repo['name']}.",
+                        description=f"{repo_display_name} references and integrates with {other_repo.get('name', other_repo['id'])}.",
                         weight=2.0,
                     )
 
@@ -285,7 +291,9 @@ class KnowledgeGraphBuilder:
                         target_id=tgt["id"],
                         rel_type=rel_type,
                         label=label,
-                        description=desc_fmt.format(src=src["name"], tgt=tgt["name"]),
+                        description=desc_fmt.format(
+                            src=src.get("name", src["id"]), tgt=tgt.get("name", tgt["id"])
+                        ),
                         weight=weight,
                     )
 
@@ -298,8 +306,13 @@ class KnowledgeGraphBuilder:
         repo_high_tech: List[List[str]] = []
         tech_to_indices: Dict[str, List[int]] = defaultdict(list)
         for idx, repo in enumerate(repositories):
+            raw_tech = repo.get("tech_stack")
             techs = sorted(
-                {tl for t in repo.get("tech_stack", []) if (tl := t.lower()) in _HIGH_VALUE_TECH}
+                {
+                    tl
+                    for t in (raw_tech if isinstance(raw_tech, list) else ())
+                    if isinstance(t, str) and (tl := t.lower()) in _HIGH_VALUE_TECH
+                }
             )
             repo_high_tech.append(techs)
             for tech in techs:
@@ -330,7 +343,7 @@ class KnowledgeGraphBuilder:
                     target_id=repo_b["id"],
                     rel_type=_REL_SHARES_TECH,
                     label=f"Shared Tech ({tech_list_str})",
-                    description=f"{repo_a['name']} and {repo_b['name']} both utilize {tech_list_str}.",
+                    description=f"{repo_a.get('name', repo_a['id'])} and {repo_b.get('name', repo_b['id'])} both utilize {tech_list_str}.",
                     weight=1.0,
                 )
 
@@ -345,7 +358,7 @@ class KnowledgeGraphBuilder:
         if len(edges) >= total_repos or total_repos <= 1:
             return
         edge_cap = total_repos * 2
-        repo_langs = [(r.get("primary_language") or "").lower() for r in repositories]
+        repo_langs = [str(r.get("primary_language") or "").lower() for r in repositories]
 
         by_cluster: Dict[str, List[int]] = defaultdict(list)
         by_lang: Dict[str, List[int]] = defaultdict(list)
@@ -391,7 +404,7 @@ class KnowledgeGraphBuilder:
                     target_id=repo_b["id"],
                     rel_type=_REL_SHARES_TECH,
                     label=reason,
-                    description=f"{repo_a['name']} and {repo_b['name']} share {reason.lower()}.",
+                    description=f"{repo_a.get('name', repo_a['id'])} and {repo_b.get('name', repo_b['id'])} share {reason.lower()}.",
                     weight=0.8,
                 )
 

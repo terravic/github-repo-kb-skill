@@ -163,6 +163,44 @@ class TestGitHubScanner(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.scanner.scan_online("https://github.com/pallets", max_repos=True)
 
+    def test_http_error_closes_response_and_nonfinite_ints_coerce_safely(self):
+        import io
+        import urllib.error
+
+        fake_fp = io.BytesIO(b'{"message": "Not Found"}')
+        http_err = urllib.error.HTTPError(
+            "https://api.github.com/orgs/missing/repos",
+            404,
+            "Not Found",
+            {"X-Test": "1"},
+            fake_fp,
+        )
+        close_mock = mock.MagicMock(wraps=http_err.close)
+        http_err.close = close_mock
+
+        fake_opener = mock.MagicMock()
+        fake_opener.open.side_effect = http_err
+        self.scanner._opener = fake_opener
+
+        with mock.patch("scripts.scanner._assert_safe_api_url"):
+            status, payload, headers = self.scanner._make_api_request(
+                "https://api.github.com/orgs/missing/repos"
+            )
+        self.assertEqual(status, 404)
+        self.assertIn("Not Found", payload["body"])
+        self.assertEqual(headers.get("X-Test"), "1")
+        close_mock.assert_called_once()
+
+        norm = self.scanner._normalize_repo({
+            "name": "inf-repo",
+            "stars": float("inf"),
+            "forks": float("-inf"),
+            "open_issues": float("nan"),
+        })
+        self.assertEqual(norm["stars"], 0)
+        self.assertEqual(norm["forks"], 0)
+        self.assertEqual(norm["open_issues"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

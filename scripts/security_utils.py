@@ -227,7 +227,9 @@ def _get_protected_system_dirs() -> List[str]:
 def is_within_dir(path_real: str, dir_real: str) -> bool:
     """Return True if resolved path_real resides inside dir_real."""
     try:
-        return os.path.commonpath([dir_real, path_real]) == dir_real
+        norm_dir = os.path.normcase(os.path.normpath(dir_real))
+        norm_path = os.path.normcase(os.path.normpath(path_real))
+        return os.path.commonpath([norm_dir, norm_path]) == norm_dir
     except ValueError:
         return False
 
@@ -297,6 +299,8 @@ def write_text_safe(file_path: str, content: str) -> None:
     """Write UTF-8 text (LF newlines) to file_path while atomically refusing symlink targets via O_NOFOLLOW."""
     assert_not_symlink_file(file_path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
@@ -389,6 +393,10 @@ def load_json_limited(path: str, max_bytes: int = MAX_JSON_DATA_BYTES) -> Any:
         f = open(path, "rb")
     except (FileNotFoundError, IsADirectoryError) as exc:
         raise FileNotFoundError(f"JSON file not found: {path}") from exc
+    except PermissionError as exc:
+        if os.path.isdir(path):
+            raise FileNotFoundError(f"JSON file not found: {path}") from exc
+        raise
     with f:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode):
@@ -616,7 +624,9 @@ def export_user_data(
     """
     clean_uid = _normalize_user_id(user_id)
 
-    fmt_lower = (fmt or "json").strip().lower()
+    if not isinstance(fmt, str):
+        raise ValueError("Export format must be 'json' or 'csv'.")
+    fmt_lower = fmt.strip().lower()
     if fmt_lower not in ("json", "csv"):
         raise ValueError("Export format must be 'json' or 'csv'.")
 
@@ -749,10 +759,9 @@ def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]
     uid_lower = clean_uid.lower()
     owner_matches = str(meta.get("owner") or "").strip().lower() == uid_lower
 
-    remaining_repos = [
-        r for r in repos if isinstance(r, dict) and not _repo_belongs_to_user(r, uid_lower)
-    ]
-    deleted_count = len(repos) - len(remaining_repos)
+    dict_repos = [r for r in repos if isinstance(r, dict)]
+    remaining_repos = [r for r in dict_repos if not _repo_belongs_to_user(r, uid_lower)]
+    deleted_count = len(dict_repos) - len(remaining_repos)
 
     if not owner_matches and deleted_count == 0:
         return _purge_result(clean_uid)
@@ -766,7 +775,7 @@ def delete_user_data(user_id: str, output_dir: str = "output") -> Dict[str, Any]
         return _purge_result(
             clean_uid,
             purged=True,
-            deleted_repositories=len(repos) if owner_matches else deleted_count,
+            deleted_repositories=len(dict_repos) if owner_matches else deleted_count,
             removed_files=removed_files,
         )
 
